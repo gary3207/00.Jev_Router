@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import sys
 import types
 import unittest
@@ -37,6 +38,17 @@ class StatusTest(unittest.TestCase):
         st = plugin._aa_status({})
         self.assertIn("조회에 실패", st["help"])
         self.assertNotIn("secret-123", repr(st))
+
+    def test_widget_refused_after_first_setup(self):
+        saved = [{"provider": "p", "model": "m"}]
+        orig = (plugin._available, plugin._effort, plugin.router.load)
+        plugin._available, plugin._effort, plugin.router.load = (lambda: {"p": ["m"]}), (lambda: "medium"), (lambda _p: saved)
+        try:
+            out = json.loads(plugin._models({"action": "widget"}))
+        finally:
+            plugin._available, plugin._effort, plugin.router.load = orig
+        self.assertIn("first setup", out["error"])
+        self.assertNotIn("show", out)
 
 
 if __name__ == "__main__":

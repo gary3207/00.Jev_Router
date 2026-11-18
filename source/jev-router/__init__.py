@@ -153,6 +153,9 @@ def _models(args: dict, **_) -> str:
                    notes=[] if aa else [_aa_status(aa)["help"]])
     if action == "widget":
         avail, saved, effort = _available(), router.load(_config_path()), _effort()
+        if saved:  # picker is first-setup only; afterwards the AA refresh job updates the list
+            return _ok(error="allowed models already saved; the picker is shown only at first setup",
+                       candidates=saved)
         aa, usage, extra = _aa(), _usage(avail), _extra()
         facts = {"effort": effort, "aa_help": _aa_status(aa)["help"],
                  "bench": {router.key({"provider": p, "model": m}):
@@ -232,10 +235,11 @@ MODELS_SCHEMA = {
     "description": ("jev-router candidate models. action=status reports whether AA_API_KEY is set and AA data loads "
                     "(never the key) with a Korean help text. action=options returns {question, options} to pass unchanged to "
                     "the Jev MCP `choice` tool (options carry AA benchmark scores and live subscription quota per "
-                    "allowed model). action=widget writes a checkbox picker (desktop) and returns a ::preview line to "
-                    "put alone on its own line; its Save button sends 'jev-router save {json}'. action=available lists "
-                    "models authenticated in THIS Hermes; action=show prints the allowed list; action=save stores the "
-                    "models the USER checked (validated against available)."),
+                    "allowed model). action=widget (first setup only: refused once a list is saved) writes a checkbox "
+                    "picker (desktop) and returns a ::preview line to put alone on its own line; its Save button sends "
+                    "'jev-router save {json}'. action=available lists models authenticated in THIS Hermes; action=show "
+                    "prints the allowed list; action=save stores the list (validated against available): the user's "
+                    "first-setup picks, later the AA refresh job's recommended additions/removals."),
     "parameters": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["status", "options", "widget", "available", "show", "save"]},
         "message": {"type": "string", "description": "widget only: status text shown at the top (e.g. save result)."},

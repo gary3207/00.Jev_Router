@@ -13,7 +13,7 @@ Analysis (AA) benchmark scores and live subscription quota. The task then runs o
 (`jev_delegate`) linked to the current session. The current session keeps the conversation and asks the user
 any questions. Reasoning effort is not chosen per task: children inherit the parent's level.
 
-## Setup (once per Hermes install/profile, or when the user wants to change models)
+## Setup (first install only: no allowed list saved yet)
 
 0. **AA key check:** call `jev_router_models action=status`. If `aa_key_set` is false, tell the user `help` in one
    or two lines: get a free key at artificialanalysis.ai and add `AA_API_KEY=<key>` to `env_path`. Offer to open
@@ -21,18 +21,25 @@ any questions. Reasoning effort is not chosen per task: children inherit the par
    '\"<env_path>\"'"`). Never read, print, or accept the key in chat. After they save it, run `status` again; only
    `aa_key_set` and `aa_data` are checked. The user may skip: setup continues, and Jev then gets quota facts only.
    If the key is set but `aa_data` is false, report `help` (key error or network).
-1. `jev_router_models action=show`. If allowed models already exist, skip to Routing unless the user asked to change them.
+1. `jev_router_models action=show`. If allowed models already exist, skip to Routing. Never show the picker
+   again: `action=widget` refuses once a list is saved.
 2. **Desktop app (default):** call `jev_router_models action=widget`. Put the returned `show` line
    (`::preview{file="..."}`) alone on its own line in your reply, and add one sentence asking the user to check the
    models they allow and press 저장. Each model shows its AA scores and each provider its remaining quota, for
    reference only. The user only checks; there are no tiers.
 3. When a hidden user turn arrives that starts with `jev-router save `, parse the JSON after it and call
-   `jev_router_models action=save` with its `candidates`. Then answer by updating the widget: call `action=widget`
-   with `message` set to the result (for example "저장됨: 5개" or the error details) and show the new `::preview`
-   line. Keep prose to one line.
+   `jev_router_models action=save` with its `candidates`. Answer in one line of text (for example "저장됨: 5개"
+   or the error details). Do not show the picker again.
 4. **Fallback (no widget surface: messaging, CLI):** call `action=available`, then let the USER check models with
    `clarify` multi_select. Ask one question per provider, with at most 4 models per question and 5 questions per
-   call. Then call `action=save`. Never pick models silently.
+   call. Then call `action=save`.
+
+## Updating the list after first setup
+
+The AA refresh (Kanban job "JEV router 모델 재선정", run when the user moves its card to Ready) updates the list
+without the picker. It applies only firm recommendations (add / replace A→B / remove), keeps "검토" items as they
+are, uses only models in `action=available`, backs up `candidates.json` first, and refuses to save an empty or
+single-provider list. If the user names models to add or remove in chat, apply that with `action=save`.
 
 The list lives at `$HERMES_HOME/jev-router/candidates.json`, one per profile. AA scores need `AA_API_KEY` in `.env`
 (cached for 24h). Quota comes from `hermes usage --json` (cached for 5 minutes).
