@@ -69,10 +69,14 @@ class RouterTest(unittest.TestCase):
         data = json.loads(html[len("<script>const D = "):-len(";</script>")].replace("<\\/", "</"))
         self.assertEqual(data["facts"], {"effort": "medium"})
 
-    def test_parse_child(self):
-        self.assertEqual(router.parse_child("NEEDS_INPUT: which branch?"),
-                         {"status": "needs_input", "question": "which branch?"})
-        self.assertEqual(router.parse_child(" done "), {"status": "done", "result": "done"})
+    def test_ladder_orders_by_aa_and_reports_missing(self):
+        cands = [{"provider": "anthropic", "model": "claude-opus-5-5"}, {"provider": "openai-codex", "model": "gpt-6.1-sol"},
+                 {"provider": "x", "model": "unknown"}]
+        order, missing = router.ladder(cands, AA, "medium")
+        self.assertEqual([c["model"] for c in order], ["gpt-6.1-sol", "claude-opus-5-5"])
+        self.assertEqual(missing, ["x/unknown"])
+        self.assertEqual(router.price("claude-opus-5.5", AA, "medium"), [4, 20])
+        self.assertIsNone(router.price("gpt-6.1-sol", AA, "medium"))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,171 @@
+"""jev-router usage report. Pure: reads usage.jsonl only (no network, no LLM, no Hermes imports).
+
+    python3 report.py                     # last 24h of this Hermes home
+    python3 report.py --window 7d         # 24h | 7d | 30d | all
+    python3 report.py --all-profiles      # ~/.hermes + ~/.hermes/profiles/*
+
+Accounting adapted from okjpg/jev-hermes-router report.py (MIT, Copyright (c) 2026 Bruno Okamoto).
+Subscriptions bill in quota, not tokens, and there is no public quota API, so API list price (from Artificial
+Analysis, written into each row at log time) is the proxy. Per call:
+  actual   = tokens that ran, priced at the model jev-router applied
+  baseline = the same tokens on the session model, assuming its cache would always be warm
+so switching models pays for the cache it loses: the number is conservative.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from pathlib import Path
+
+CACHE_READ_RATIO = 0.1  # shortcut: cache read priced at 10% of input (AA has no cached price); upgrade if AA adds one
+JEV_PER_M = 0.042       # TypeSafe Jev input price, US$/Mtok
+WINDOWS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "all": None}
+LABELS = {"24h": "최근 24시간", "7d": "최근 7일", "30d": "최근 30일", "all": "설치 이후 전체"}
+
+
+def _cost(p, fresh: float, cached: float, out: float) -> float:
+    return (fresh * p[0] + cached * p[0] * CACHE_READ_RATIO + out * p[1]) / 1e6
+
+
+def load(path: Path, since) -> list:
+    if not path.is_file():
+        return []
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if since is None or (r.get("ts") or 0) >= since:
+            rows.append(r)
+    return sorted(rows, key=lambda r: r.get("ts") or 0)
+
+
+def summarize(rows: list) -> dict:
+    s = {"calls": 0, "turns": 0, "by_model": {}, "switches": 0, "actual": 0.0, "baseline": 0.0, "jev": 0.0,
+         "prompt": 0, "cache": 0, "jev_ms": [], "down": [0, 0.0, 0.0], "up": [0, 0.0, 0.0], "unrouted": 0,
+         "unpriced": 0, "tasks": 0, "task_models": {}, "task_fail": 0}
+    prev_prompt, prev_model = {}, {}
+    for r in rows:
+        if r.get("kind") == "task":
+            s["tasks"] += 1
+            if r.get("error"):
+                s["task_fail"] += 1
+            else:
+                s["task_models"][r["model"]] = s["task_models"].get(r["model"], 0) + 1
+            s["jev"] += (r.get("jev_tokens") or 0) * JEV_PER_M / 1e6
+            continue
+        sess = str(r.get("session") or "")
+        s["calls"] += 1
+        model = r.get("applied")
+        if not model:
+            s["unrouted"] += 1
+            continue
+        if r.get("call") == 1:
+            s["turns"] += 1
+            s["by_model"][model] = s["by_model"].get(model, 0) + 1
+            s["jev"] += (r.get("jev_tokens") or 0) * JEV_PER_M / 1e6
+            if r.get("jev_ms"):
+                s["jev_ms"].append(r["jev_ms"])
+            if sess in prev_model and prev_model[sess] != model:
+                s["switches"] += 1
+            prev_model[sess] = model
+        pt = int(r.get("prompt_tokens") or 0)
+        cr = min(int(r.get("cache_read") or 0), pt)
+        out = int(r.get("completion_tokens") or 0)
+        p_run, p_base = r.get("p_run"), r.get("p_base")
+        if p_run and p_base and pt:
+            actual = _cost(p_run, pt - cr, cr, out)
+            warm = max(cr, min(prev_prompt.get(sess, 0), pt))  # without jev the session cache stays warm
+            base = _cost(p_base, pt - warm, warm, out)
+            s["actual"] += actual
+            s["baseline"] += base
+            if p_run != p_base:
+                b = s["down"] if p_run[1] < p_base[1] else s["up"]
+                b[0] += 1
+                b[1] += actual
+                b[2] += base
+            s["prompt"] += pt
+            s["cache"] += cr
+        elif pt:
+            s["unpriced"] += 1
+        prev_prompt[sess] = pt
+    return s
+
+
+def _usd(v: float) -> str:
+    return f"US$ {v:.2f}" if v >= 0.01 else f"US$ {v:.4f}"
+
+
+def render(s: dict, window: str, label: str = "") -> str:
+    head = f"⚙️ Jev · {LABELS[window]}" + (f" · {label}" if label else "")
+    if not s["calls"] and not s["tasks"]:
+        return f"{head}\n라우팅된 메시지·작업이 없습니다. (리포트는 매번 출력해 cron이 살아 있음을 보여 줍니다.)"
+    lines = [head]
+    if s["calls"]:
+        dist = " · ".join(f"{m.split('/', 1)[-1]} {n}" for m, n in sorted(s["by_model"].items(), key=lambda x: -x[1]))
+        lines.append(f"메인 대화: {s['turns']}턴, 모델 호출 {s['calls']}회 · {dist or '라우팅 없음'}")
+    if s["baseline"]:
+        total = s["actual"] + s["jev"]
+        saving = 1 - total / s["baseline"]
+        lines.append(f"소비: {_usd(total)} 상당 (세션 모델 그대로였다면 {_usd(s['baseline'])})")
+        lines.append(f"세션 모델 대비 순{'절감' if saving >= 0 else '추가 지출'}: {abs(saving) * 100:.0f}% "
+                     "(모델 전환으로 잃은 cache 비용 포함)")
+        for sign, (n, actual, base), word in (("↓", s["down"], "낮춤"), ("↑", s["up"], "높임")):
+            if n:
+                lines.append(f"  {sign} {n}회 모델 {word}: {_usd(actual)} (세션 모델이면 {_usd(base)})")
+    if s["calls"]:
+        cache = f"{100 * s['cache'] / s['prompt']:.0f}%" if s["prompt"] else "데이터 없음"
+        ms = f"{sum(s['jev_ms']) // len(s['jev_ms'])}ms" if s["jev_ms"] else "데이터 없음"
+        lines.append(f"모델 전환 {s['switches']}회 · cache 읽기 {cache} · Jev 평균 {ms}")
+    if s["tasks"]:
+        dist = " · ".join(f"{m} {n}" for m, n in sorted(s["task_models"].items(), key=lambda x: -x[1]))
+        lines.append(f"하위 에이전트: {s['tasks']}건 · {dist or '-'}" + (f" · Jev 실패 {s['task_fail']}건" if s["task_fail"] else ""))
+    lines.append(f"Jev 비용: {_usd(s['jev'])}")
+    notes = []
+    if s["calls"] and s["turns"] < 50:
+        notes.append(f"표본이 작음({s['turns']}턴), 결론은 보류")
+    if s["unrouted"]:
+        notes.append(f"라우팅 안 된 호출 {s['unrouted']}회(Jev 오류·설정 밖 모델)")
+    if s["unpriced"]:
+        notes.append(f"AA 가격이 없어 비용 계산에서 빠진 호출 {s['unpriced']}회")
+    if notes:
+        lines.append("참고: " + "; ".join(notes) + ".")
+    lines.append("금액은 API 정가(AA) 기준 쿼터 추정치이며, 구독은 토큰 단위로 과금하지 않습니다.")
+    return "\n".join(lines)
+
+
+def homes(root: Path, all_profiles: bool) -> list:
+    if all_profiles and (root / "profiles").is_dir():
+        return [("default", root)] + [(p.name, p) for p in sorted((root / "profiles").iterdir()) if p.is_dir()]
+    return [("", root)]
+
+
+def report(root: Path, window: str = "24h", all_profiles: bool = False, now=None) -> str:
+    secs = WINDOWS[window]
+    since = None if secs is None else (now or time.time()) - secs
+    found = []
+    for name, home in homes(root, all_profiles):
+        rows = load(home / "jev-router" / "usage.jsonl", since)
+        if rows or not all_profiles:
+            found.append((name, summarize(rows)))
+    if not found:
+        return render(summarize([]), window)
+    if len(found) == 1:
+        return render(found[0][1], window)
+    return "\n\n".join(render(s, window, name) for name, s in found)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="jev-router usage report")
+    ap.add_argument("--window", default="24h", choices=sorted(WINDOWS))
+    ap.add_argument("--home", default=os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes"))
+    ap.add_argument("--all-profiles", action="store_true")
+    a = ap.parse_args()
+    print(report(Path(a.home), a.window, a.all_profiles))
+
+
+if __name__ == "__main__":
+    main()

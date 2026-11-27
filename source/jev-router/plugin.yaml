@@ -1,12 +1,42 @@
 name: jev-router
-version: 0.4.0
-description: Jev picks the model per task from user-allowed models using Artificial Analysis benchmarks and live subscription quota; runs it as a linked subagent.
+version: 0.5.0
+description: Jev picks the model and effort for every main-session turn (within the session's provider) and every subagent task (any allowed provider) from user-allowed models, using Artificial Analysis benchmarks and live subscription quota. Fails open.
 author: gary3207
 license: MIT
 kind: standalone
 provides_tools:
   - jev_router_models
-  - jev_delegate
 provides_hooks:
-  - pre_tool_call
+  - pre_llm_call
+  - post_api_request
+  - transform_llm_output
+provides_middleware:
+  - llm_request
+optional_env:
+  - TYPESAFE_API_KEY
+  - OPENROUTER_API_KEY
+  - AA_API_KEY
+config_schema:
+  enabled:
+    type: bool
+    default: false
+    description: "Main-turn routing (turned on by /jev setup)"
+  route:
+    type: str
+    default: typesafe
+    description: "Where Jev runs: typesafe | openrouter"
+  send_context:
+    type: bool
+    default: true
+    description: "Send the previous 2 user messages to Jev with the current one"
+  quiet:
+    type: bool
+    default: false
+    description: "Hide the header line above replies"
+  timeout_s:
+    type: float
+    default: 1.5
+  task_timeout_s:
+    type: float
+    default: 3.0
 tags: [jev, typesafe, routing, model, delegation]

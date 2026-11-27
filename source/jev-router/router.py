@@ -1,12 +1,9 @@
-"""jev-router core (stdlib only): candidates, AA benchmark matching, quota text, Jev option lines, child protocol."""
+"""jev-router core (stdlib only): candidates, AA benchmark matching, quota text, Jev option lines, model order."""
 import json
 import re
 from pathlib import Path
 
 NEEDS_INPUT = "NEEDS_INPUT:"
-QUESTION = ("Which model should run this task? Choose the cheapest model whose benchmark scores are enough for the "
-            "task's difficulty and stakes; prefer stronger models for hard or high-stakes work; avoid models whose "
-            "remaining quota is low.")
 # AA slug suffix per Hermes reasoning effort; AA's bare slug is the max-effort run.
 EFFORT_SUFFIX = {"none": "-non-reasoning", "minimal": "-low", "low": "-low", "medium": "-medium",
                  "high": "-high", "xhigh": "-xhigh", "max": ""}
@@ -92,12 +89,29 @@ def options(candidates: list, aa: dict, usage: dict, effort: str, extra: dict = 
     return out
 
 
-def parse_child(summary: str) -> dict:
-    """Child protocol: a final answer starting with NEEDS_INPUT: is a question for the user."""
-    text = (summary or "").strip()
-    if text.startswith(NEEDS_INPUT):
-        return {"status": "needs_input", "question": text[len(NEEDS_INPUT):].strip()}
-    return {"status": "done", "result": text}
+def strength(c: dict, aa: dict, effort: str):
+    """AA intelligence index at this effort (base slug as fallback); None when AA has no score."""
+    for slug in (aa_slug(c["model"], effort), aa_slug(c["model"], "max")):
+        v = ((aa.get(slug) or {}).get("evaluations") or {}).get("artificial_analysis_intelligence_index")
+        if v is not None:
+            return v
+    return None
+
+
+def ladder(candidates: list, aa: dict, effort: str) -> tuple:
+    """(candidates ordered weakest -> strongest, models without an AA score). Main-turn hysteresis needs an order."""
+    scored = [(strength(c, aa, effort), c) for c in candidates]
+    missing = [key(c) for s, c in scored if s is None]
+    return [c for s, c in sorted((x for x in scored if x[0] is not None), key=lambda x: x[0])], missing
+
+
+def price(model: str, aa: dict, effort: str):
+    """AA list price (input, output) US$/Mtok, or None."""
+    for slug in (aa_slug(model, effort), aa_slug(model, "max")):
+        pr = (aa.get(slug) or {}).get("pricing") or {}
+        if pr.get("price_1m_input_tokens") is not None and pr.get("price_1m_output_tokens") is not None:
+            return [pr["price_1m_input_tokens"], pr["price_1m_output_tokens"]]
+    return None
 
 
 def render_widget(template: str, available: dict, saved: list, message: str = "", facts: dict = None) -> str:

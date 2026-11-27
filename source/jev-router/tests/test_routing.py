@@ -7,76 +7,240 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.modules.setdefault("hermes_constants", types.SimpleNamespace(get_hermes_home=lambda: Path("/hh")))
+HOME = Path(tempfile.mkdtemp())
+ENV = {"TYPESAFE_API_KEY": "apikey_secret"}
+CONFIG = {"agent": {"reasoning_effort": "medium"}}
+
+
+class _Provider:  # minimal stand-in for agent.delegation_provider.DelegationProvider
+    pass
+
+
+class RouteError(ValueError):
+    pass
+
+
+sys.modules["hermes_constants"] = types.SimpleNamespace(get_hermes_home=lambda: HOME)
 sys.modules.setdefault("hermes_cli", types.ModuleType("hermes_cli"))
-sys.modules.setdefault("hermes_cli.config", types.SimpleNamespace(get_env_value=lambda k: None))
+sys.modules["hermes_cli.config"] = types.SimpleNamespace(get_env_value=lambda k: ENV.get(k),
+                                                         load_config_readonly=lambda: CONFIG)
+sys.modules.setdefault("agent", types.ModuleType("agent"))
+sys.modules["agent.delegation_provider"] = types.SimpleNamespace(DelegationProvider=_Provider,
+                                                                 DelegationRouteError=RouteError)
 
 _spec = importlib.util.spec_from_file_location("jevr_pkg2", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
 plugin = importlib.util.module_from_spec(_spec)
 sys.modules["jevr_pkg2"] = plugin
 _spec.loader.exec_module(plugin)
+jev, pol, rep = plugin.jevmod, plugin.pol, plugin.rep
+
+AA = [{"slug": s, "evaluations": {"artificial_analysis_intelligence_index": v},
+       "pricing": {"price_1m_input_tokens": pin, "price_1m_output_tokens": pout}}
+      for s, v, pin, pout in [("claude-haiku-5-5-medium", 30, 1, 5), ("claude-sonnet-5-medium", 45, 2, 10),
+                              ("claude-opus-5-5-medium", 55, 5, 25), ("gpt-6-sol-medium", 50, 2, 10)]]
 
 
-class FakeLifecycle:
-    def __init__(self):
-        self.launched, self.waited = [], []
+class Ctx:
+    def __init__(self, **settings):
+        self.settings = {"enabled": True, **settings}
 
-    def launch(self, req):
-        if req["model"] == "boom":
-            raise ValueError("no creds")
-        self.launched.append(req)
-        return types.SimpleNamespace(provider=req["provider"], model=req["model"])
+    def get_config(self, k, default=None):
+        return self.settings.get(k, default)
 
-    def wait(self, h):
-        assert len(self.launched) == self.expected, "all children must launch before the first wait"
-        self.waited.append(h)
-
-    def result(self, h):
-        return types.SimpleNamespace(handle=h, terminal_state=types.SimpleNamespace(value="completed"),
-                                     error_message=None, summary=f"done on {h.model}")
+    def set_config(self, k, v):
+        self.settings[k] = v
 
 
-class RoutingTest(unittest.TestCase):
+def answers(probs, effort=1.0, cont=0.0, stakes=0.0):
+    return {"model": {"type": "choice", "probabilities": probs},
+            "effort": {"type": "score", "score": effort, "probabilities": {}},
+            "continuation": {"type": "noul", "noul": cont}, "stakes": {"type": "noul", "noul": stakes}}
+
+
+class Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp()) / "candidates.json"
-        plugin._config_path = lambda: self.tmp
+        for f in HOME.glob("jev-router/*"):
+            f.unlink()
+        (HOME / "jev-router").mkdir(exist_ok=True)
+        (HOME / "jev-router" / "aa-cache.json").write_text(json.dumps(AA))
+        (HOME / "jev-router" / "usage-cache.json").write_text("{}")
+        plugin._ctx = Ctx()
+        # module-level stubs can be replaced by other test files at discover time; pin what routing reads
+        plugin._home, plugin._env, plugin._effort = (lambda: HOME / "jev-router"), ENV.get, (lambda: "medium")
+        plugin._turn.clear()
+        plugin._session.clear()
+        self.asked = []
+        self.reply = None
+        self._ask = jev.ask
 
-    def save(self, *models):
-        self.tmp.write_text(json.dumps({"candidates": [{"provider": "anthropic", "model": m} for m in models]}))
+        def fake_ask(state, questions, **kw):
+            self.asked.append((state, questions, kw))
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return jev.JevResult(answers=self.reply, usage={"input_tokens": 100}, ms=300)
+        jev.ask = fake_ask
 
-    def test_guard_blocks_spawn_only_when_routing_set_up(self):
-        self.assertIsNone(plugin._route_guard(tool_name="delegate_task", args={"tasks": [{"goal": "x"}]}))
-        self.save("claude-haiku-5-5")
-        block = plugin._route_guard(tool_name="delegate_task", args={"tasks": [{"goal": "x"}]})
-        self.assertEqual(block["action"], "block")
-        self.assertIn("jev_delegate", block["message"])
-        self.assertIsNone(plugin._route_guard(tool_name="delegate_task", args={"action": "list"}))
-        self.assertIsNone(plugin._route_guard(tool_name="terminal", args={}))
+    def tearDown(self):
+        jev.ask = self._ask
 
-    def test_batch_runs_in_parallel_and_keeps_order(self):
-        self.save("claude-haiku-5-5", "claude-opus-5-5", "boom")
-        svc = FakeLifecycle()
-        svc.expected = 2
-        run = plugin._make_delegate(types.SimpleNamespace(subagent_lifecycle=svc))
-        out = json.loads(run({"tasks": [
-            {"goal": "a", "choice": "anthropic/claude-haiku-5-5", "confidence": 0.8},
-            {"goal": "b", "choice": "openai/not-allowed"},
-            {"goal": "c", "choice": "anthropic/claude-opus-5-5"},
-            {"goal": "d", "choice": "anthropic/boom"},
-        ]}))["results"]
-        self.assertEqual([r.get("ran_on", {}).get("model") for r in out],
-                         ["claude-haiku-5-5", None, "claude-opus-5-5", None])
-        self.assertIn("not a saved candidate", out[1]["error"])
-        self.assertIn("launch failed", out[3]["error"])
+    def save(self, *keys):
+        plugin.router.save(plugin._config_path(), [dict(zip(("provider", "model"), k.split("/", 1))) for k in keys])
 
-    def test_single_task_shape_unchanged(self):
-        self.save("claude-haiku-5-5")
-        svc = FakeLifecycle()
-        svc.expected = 1
-        run = plugin._make_delegate(types.SimpleNamespace(subagent_lifecycle=svc))
-        out = json.loads(run({"goal": "a", "choice": "anthropic/claude-haiku-5-5"}))
-        self.assertEqual(out["ran_on"]["model"], "claude-haiku-5-5")
-        self.assertEqual(out["route"]["by"], "jev choice")
+
+class JevTransportTest(unittest.TestCase):
+    def test_key_sent_as_bearer_and_errors_sanitized(self):
+        seen = {}
+
+        def fetch(url, body, headers, timeout):
+            seen.update(url=url, headers=headers)
+            return 200, json.dumps({"model": "jev-1", "answers": {"s": {"type": "noul", "noul": 0.2}}}).encode()
+        q = {"s": {"type": "noul", "instructions": "x"}}
+        r = jev.ask({"prompt": "hi"}, q, key="k1", fetch=fetch)
+        self.assertEqual(seen["headers"]["Authorization"], "Bearer k1")
+        self.assertTrue(seen["url"].startswith("https://"))
+        self.assertEqual(r.answers["s"]["noul"], 0.2)
+        with self.assertRaises(jev.JevError) as e:
+            jev.ask({}, q, key="k1", fetch=lambda *a: (401, b"secret body"))
+        self.assertEqual(e.exception.reason(), "http_error 401")
+        with self.assertRaises(jev.JevError):
+            jev.ask({}, q, key="", fetch=fetch)
+
+
+class PolicyTest(unittest.TestCase):
+    L = ["a/weak", "a/mid", "a/strong"]
+
+    def test_steps_down_only_with_mass_and_holds_on_continuation(self):
+        d = pol.decide(answers({"a/weak": 0.7, "a/mid": 0.2, "a/strong": 0.1}), self.L, current=2)
+        self.assertEqual(d.key, "a/weak")
+        d = pol.decide(answers({"a/weak": 0.7, "a/mid": 0.2, "a/strong": 0.1}, cont=0.9), self.L, current=2)
+        self.assertEqual((d.key, d.tags), ("a/strong", ["이어감"]))
+
+    def test_stakes_never_steps_down_and_raises_effort(self):
+        d = pol.decide(answers({"a/weak": 0.9, "a/mid": 0.1}, effort=0, stakes=0.9), self.L, current=1)
+        self.assertEqual((d.key, d.effort), ("a/mid", "medium"))
+        self.assertIn("위험", d.tags)
+
+    def test_steps_up_with_half_mass(self):
+        d = pol.decide(answers({"a/weak": 0.3, "a/mid": 0.2, "a/strong": 0.5}, effort=3), self.L, current=0)
+        self.assertEqual((d.key, d.effort), ("a/strong", "xhigh"))
+
+    def test_pick_task(self):
+        p = pol.pick_task(answers({"a/weak": 0.1, "a/mid": 0.6, "a/strong": 0.3}, effort=2), self.L)
+        self.assertEqual((p["choice"], p["runner_up"], p["effort"]), ("a/mid", "a/strong", "high"))
+
+
+class MainTurnTest(Base):
+    def turn(self, text="build me a parser", provider="anthropic", model="claude-opus-5-5", request=None):
+        plugin.on_pre_llm_call(session_id="s1", turn_id="t1", user_message=text, platform="desktop")
+        req = request or {"model": model, "max_tokens": 128000, "thinking": {"type": "adaptive"}}
+        return plugin.on_llm_request(turn_id="t1", session_id="s1", provider=provider, model=model, request=req,
+                                     api_call_count=1, api_mode="anthropic_messages")
+
+    def test_swaps_model_and_effort_within_session_provider(self):
+        self.save("anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-5", "openai-codex/gpt-6-sol")
+        self.reply = answers({"anthropic/claude-haiku-5-5": 0.8, "anthropic/claude-sonnet-5": 0.15,
+                              "anthropic/claude-opus-5-5": 0.05}, effort=0)
+        out = self.turn()
+        state, questions, kw = self.asked[0]
+        self.assertEqual(list(questions["model"]["criteria"]),  # session provider only, weakest -> strongest
+                         ["anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-5", "anthropic/claude-opus-5-5"])
+        self.assertEqual(kw["key"], "apikey_secret")
+        self.assertEqual(state["prompt"], "build me a parser")
+        req = out["request"]
+        self.assertEqual(req["model"], "claude-haiku-5-5")
+        self.assertNotIn("thinking", req)  # haiku: no thinking
+        self.assertLessEqual(req["max_tokens"], 64000)
+        # tool-loop call of the same turn reuses the decision without asking Jev again
+        again = plugin.on_llm_request(turn_id="t1", session_id="s1", provider="anthropic", api_call_count=2,
+                                      request={"model": "claude-opus-5-5"})
+        self.assertEqual((again["request"]["model"], len(self.asked)), ("claude-haiku-5-5", 1))
+        plugin.on_post_api_request(turn_id="t1", session_id="s1", provider="anthropic", api_call_count=1,
+                                   response_model="claude-haiku-5-5",
+                                   usage={"prompt_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100})
+        head = plugin.on_transform_llm_output(turn_id="t1", response_text="hello")
+        self.assertTrue(head.startswith("⚙️ claude-haiku-5-5") and head.endswith("hello"))
+        self.assertIsNone(plugin.on_transform_llm_output(turn_id="t1", response_text=head))  # once per turn
+        log = (HOME / "jev-router" / "usage.jsonl").read_text()
+        row = json.loads(log.splitlines()[0])
+        self.assertEqual((row["applied"], row["p_run"], row["p_base"]), ("claude-haiku-5-5", [1, 5], [5, 25]))
+        self.assertNotIn("apikey_secret", log)
+
+    def test_adaptive_effort_on_non_haiku(self):
+        self.save("anthropic/claude-sonnet-5")
+        self.reply = answers({"anthropic/claude-sonnet-5": 0.9}, effort=2)
+        req = self.turn()["request"]
+        self.assertEqual((req["model"], req["output_config"]["effort"]), ("claude-sonnet-5", "high"))
+
+    def test_codex_effort(self):
+        self.save("openai-codex/gpt-6-sol")
+        (HOME / "jev-router" / "aa-cache.json").write_text(json.dumps(
+            AA + [{"slug": "gpt-6-astra-medium", "evaluations": {"artificial_analysis_intelligence_index": 60}}]))
+        self.reply = answers({"openai-codex/gpt-6-sol": 0.9}, effort=0)
+        req = self.turn(provider="openai-codex", model="gpt-6-astra", request={"model": "gpt-6-astra"})["request"]
+        self.assertEqual((req["model"], req["reasoning"]["effort"]), ("gpt-6-sol", "low"))
+
+    def test_fails_open(self):
+        self.save("anthropic/claude-haiku-5-5")
+        self.reply = jev.JevError("timeout_or_transport")
+        self.assertIsNone(self.turn())
+        self.assertIn("timeout_or_transport", plugin.on_transform_llm_output(turn_id="t1", response_text="x"))
+
+    def test_skips_without_aa_score_or_when_disabled(self):
+        self.save("anthropic/claude-mystery")
+        self.reply = answers({})
+        self.assertIsNone(self.turn())
+        self.assertEqual(self.asked, [])
+        self.assertIn("AA 점수 없음", plugin._turn["t1"]["skip"])
+        plugin._ctx = Ctx(enabled=False)
+        plugin._turn.clear()
+        self.assertIsNone(self.turn())
+        self.assertEqual(plugin._turn, {})
+
+    def test_subagent_and_cron_turns_untouched(self):
+        plugin.on_pre_llm_call(session_id="c", turn_id="t9", user_message="x", parent_session_id="p")
+        plugin.on_pre_llm_call(session_id="c", turn_id="t8", user_message="x", platform="cron")
+        self.assertEqual(plugin._turn, {})
+
+
+class BackendTest(Base):
+    def test_routes_task_with_effort_across_providers(self):
+        self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+        self.reply = answers({"anthropic/claude-haiku-5-5": 0.2, "openai-codex/gpt-6-sol": 0.8}, effort=2)
+        route = plugin._make_backend().route_task({"goal": "refactor", "context": "repo x", "index": 0},
+                                                  {"model": "", "service_tier": "fast"})
+        self.assertEqual((route["provider"], route["model"], route["reasoning_effort"]),
+                         ("openai-codex", "gpt-6-sol", "high"))
+        self.assertIn("80%", route["label"])
+        self.assertEqual(self.asked[0][0], {"task": "refactor", "context": "repo x"})
+
+    def test_user_override_validated_and_failure_falls_back(self):
+        self.save("anthropic/claude-haiku-5-5")
+        b = plugin._make_backend()
+        self.assertEqual(b.route_task({"jev_model": "anthropic/claude-haiku-5-5"}, {})["model"], "claude-haiku-5-5")
+        with self.assertRaises(RouteError):
+            b.route_task({"jev_model": "openai/gpt-x"}, {})
+        self.reply = jev.JevError("missing_key")
+        route = b.route_task({"goal": "x"}, {"model": "default-model", "service_tier": "fast"})
+        self.assertEqual(route["model"], "default-model")
+        self.assertNotIn("service_tier", route)
+        self.assertIn("missing_key", route["label"])
+
+
+class ReportTest(unittest.TestCase):
+    def test_warm_cache_baseline_and_switch_cost(self):
+        rows = [
+            {"kind": "turn", "session": "s", "call": 1, "applied": "haiku", "p_run": [1, 5], "p_base": [5, 25],
+             "prompt_tokens": 1_000_000, "cache_read": 0, "completion_tokens": 0, "jev_tokens": 1000, "jev_ms": 300},
+            {"kind": "turn", "session": "s", "call": 2, "applied": "haiku", "p_run": [1, 5], "p_base": [5, 25],
+             "prompt_tokens": 1_000_000, "cache_read": 1_000_000, "completion_tokens": 0},
+            {"kind": "task", "model": "a/m", "jev_tokens": 0},
+            {"kind": "turn", "session": "s", "call": 1, "applied": None},
+        ]
+        s = rep.summarize(rows)
+        self.assertAlmostEqual(s["actual"], 1.0 + 0.1)
+        self.assertAlmostEqual(s["baseline"], 5.0 + 0.5)
+        self.assertEqual((s["turns"], s["tasks"], s["unrouted"], s["down"][0]), (1, 1, 1, 2))
+        self.assertIn("절감", rep.render(s, "24h"))
 
 
 if __name__ == "__main__":
