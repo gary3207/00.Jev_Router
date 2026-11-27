@@ -9,7 +9,7 @@ merged = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 jr = Path(sys.argv[2])
 out, collected = Path(sys.argv[3]), sys.argv[4]
 api = {m["slug"]: m for m in json.loads((jr / "aa-cache.json").read_text(encoding="utf-8"))}
-usage = json.loads((jr / "usage-cache.json").read_text(encoding="utf-8"))
+usage = {p.stem[len("quota-"):]: json.loads(p.read_text(encoding="utf-8")) for p in jr.glob("quota-*.json")}
 allowed = {f"{c['provider']}/{c['model']}" for c in json.loads((jr / "candidates.json").read_text(encoding="utf-8"))["candidates"]}
 old = json.loads(next(jr.glob("aa-extra.*.bak.json")).read_text(encoding="utf-8"))
 

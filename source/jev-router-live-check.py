@@ -19,7 +19,6 @@ aa = [{"slug": s, "evaluations": {"artificial_analysis_intelligence_index": v},
       for s, v, a, b in [("claude-haiku-5-5-medium", 30, 1, 5), ("claude-opus-5-5-medium", 55, 5, 25),
                          ("gpt-6-sol-medium", 50, 2, 10)]]
 (home / "jev-router" / "aa-cache.json").write_text(json.dumps(aa))
-(home / "jev-router" / "usage-cache.json").write_text("{}")
 (home / "jev-router" / "candidates.json").write_text(json.dumps({"candidates": [
     {"provider": "anthropic", "model": "claude-haiku-5-5"}, {"provider": "openai-codex", "model": "gpt-6-sol"}]}))
 os.environ.pop("TYPESAFE_API_KEY", None)

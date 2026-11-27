@@ -79,6 +79,25 @@ def quota_text(usage) -> str:
     return "잔량 " + ", ".join(wins) if wins else "잔량 정보 없음"
 
 
+LOW_QUOTA = 20  # % remaining; a provider below this is skipped while another provider is not low
+
+
+def remaining(usage):
+    """Lowest remaining % over the provider's windows (session, week, ...); None when unknown."""
+    if not usage or usage.get("unavailable_reason"):
+        return None
+    left = [100 - w["used_percent"] for w in usage.get("windows", []) if w.get("used_percent") is not None]
+    return min(left) if left else None
+
+
+def drop_low_quota(cands: dict, usage: dict) -> dict:
+    """{provider/model: candidate} without providers under LOW_QUOTA. Every provider low (or unknown quota) -> all kept."""
+    def low(c):
+        r = remaining(usage.get(c["provider"]))
+        return r is not None and r < LOW_QUOTA
+    return {k: c for k, c in cands.items() if not low(c)} or cands
+
+
 def options(candidates: list, aa: dict, usage: dict, effort: str, extra: dict = None) -> dict:
     """Jev choice options {provider/model: one-line facts}; aa/extra keyed by AA slug, usage by provider."""
     extra = extra or {}

@@ -63,10 +63,10 @@ class Base(unittest.TestCase):
             f.unlink()
         (HOME / "jev-router").mkdir(exist_ok=True)
         (HOME / "jev-router" / "aa-cache.json").write_text(json.dumps(AA))
-        (HOME / "jev-router" / "usage-cache.json").write_text("{}")
         plugin._ctx = Ctx()
         # module-level stubs can be replaced by other test files at discover time; pin what routing reads
         plugin._home, plugin._env, plugin._effort = (lambda: HOME / "jev-router"), ENV.get, (lambda: "medium")
+        plugin._usage_one = lambda provider: None  # no real `hermes usage` calls in tests
         plugin._turn.clear()
         plugin._session.clear()
         self.asked = []
@@ -213,6 +213,31 @@ class BackendTest(Base):
         self.assertIn("80%", route["label"])
         self.assertEqual(self.asked[0][0], {"task": "refactor", "context": "repo x"})
 
+    def quota(self, **used):
+        for p, pct in used.items():
+            (HOME / "jev-router" / f"quota-{p.replace('_', '-')}.json").write_text(
+                json.dumps({"windows": [{"label": "w", "used_percent": pct}]}))
+
+    def route(self):
+        return plugin._make_backend().route_task({"goal": "x"}, {"model": ""})
+
+    def test_low_quota_provider_not_offered_to_jev(self):
+        self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+        self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
+        self.quota(anthropic=85, openai_codex=3)
+        route = self.route()
+        self.assertEqual(list(self.asked[0][1]["model"]["criteria"]), ["openai-codex/gpt-6-sol"])
+        self.assertIn("제외: anthropic", route["label"])
+
+    def test_every_provider_low_leaves_choice_to_jev(self):
+        self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+        self.reply = answers({"anthropic/claude-haiku-5-5": 0.9, "openai-codex/gpt-6-sol": 0.1})
+        self.quota(anthropic=85, openai_codex=95)
+        route = self.route()
+        self.assertEqual(len(self.asked[0][1]["model"]["criteria"]), 2)
+        self.assertEqual(route["model"], "claude-haiku-5-5")
+        self.assertNotIn("제외", route["label"])
+
     def test_user_override_validated_and_failure_falls_back(self):
         self.save("anthropic/claude-haiku-5-5")
         b = plugin._make_backend()
@@ -224,6 +249,17 @@ class BackendTest(Base):
         self.assertEqual(route["model"], "default-model")
         self.assertNotIn("service_tier", route)
         self.assertIn("missing_key", route["label"])
+
+
+class QuotaTest(Base):
+    def test_main_turn_call_does_not_hide_subagent_quota(self):
+        seen = {"anthropic": {"windows": [{"label": "Current week", "used_percent": 9}]},
+                "openai-codex": {"windows": [{"label": "Weekly", "used_percent": 3}]}}
+        plugin._usage_one = lambda provider: seen[provider]
+        plugin._usage(["openai-codex"])  # warm GPT quota
+        plugin._usage(["anthropic"])  # main turn asks for one provider
+        got = plugin._usage(["anthropic", "openai-codex"], block=False)  # subagent route, never waits
+        self.assertIn("97% 남음", plugin.router.quota_text(got["openai-codex"]))
 
 
 class ReportTest(unittest.TestCase):

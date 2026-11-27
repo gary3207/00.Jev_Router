@@ -38,6 +38,16 @@ class RouterTest(unittest.TestCase):
         self.assertIn("잔량 정보 없음", o["openai-codex/gpt-6.1-sol"])
         self.assertTrue(o["copilot/unknown-x"].startswith("벤치마크 없음"))
 
+    def test_low_quota_provider_dropped_unless_all_low(self):
+        def u(*used):
+            return {"windows": [{"label": "w", "used_percent": x} for x in used]}
+        c = {"a/x": {"provider": "a", "model": "x"}, "b/y": {"provider": "b", "model": "y"}}
+        self.assertEqual(list(router.drop_low_quota(c, {"a": u(81, 10), "b": u(50)})), ["b/y"])  # 19% left -> low
+        self.assertEqual(list(router.drop_low_quota(c, {"a": u(80), "b": u(50)})), ["a/x", "b/y"])  # 20% is not low
+        self.assertEqual(list(router.drop_low_quota(c, {"a": u(90), "b": u(95)})), ["a/x", "b/y"])  # both low: Jev decides
+        self.assertEqual(list(router.drop_low_quota(c, {"a": u(99), "b": None})), ["b/y"])  # unknown is not low
+        self.assertEqual(list(router.drop_low_quota(c, {})), ["a/x", "b/y"])
+
     def test_extra_scores_merge(self):
         extra = {"claude-opus-5-5-medium": {"Terminal-Bench 4.0": "53%", "NewEval": "7"},
                  "only-site-medium": {"SciCode": "50%"}}

@@ -171,17 +171,9 @@ def _usage_one(provider: str):
 
 
 def _usage(providers, block: bool = True) -> dict:
-    """{provider: `hermes usage --json`} via the public CLI, cached 5 minutes as a whole."""
-    providers = sorted(set(providers))
-
-    def fetch():
-        with ThreadPoolExecutor(max_workers=max(1, len(providers))) as ex:
-            return dict(zip(providers, ex.map(_usage_one, providers)))
-    cached = _cached("usage-cache.json", USAGE_TTL, fetch, block) or {}
-    if block and not set(providers) <= set(cached):  # candidate set changed since the cache was written
-        (_home() / "usage-cache.json").unlink(missing_ok=True)
-        cached = _cached("usage-cache.json", USAGE_TTL, fetch) or {}
-    return cached
+    """{provider: `hermes usage --json`}, each cached 5 minutes in its own file. One shared file let calls with
+    different provider sets (main turn: one; subagents: several) overwrite each other, hiding GPT quota."""
+    return {p: _cached(f"quota-{p}.json", USAGE_TTL, lambda p=p: _usage_one(p), block) for p in sorted(set(providers))}
 
 
 def _effort() -> str:
@@ -439,8 +431,10 @@ def _make_backend():
 def _route_task(task: dict, cands: dict, default: dict) -> dict:
     effort_cfg = _effort()
     aa = _aa(block=False)
-    options = router.options(list(cands.values()), aa, _usage({c["provider"] for c in cands.values()}, block=False),
-                             effort_cfg, _extra())
+    usage = _usage({c["provider"] for c in cands.values()}, block=False)
+    kept = router.drop_low_quota(cands, usage)  # low-quota provider is not offered while another one has room
+    skipped = {c["provider"] for c in cands.values()} - {c["provider"] for c in kept.values()}
+    options = router.options(list(kept.values()), aa, usage, effort_cfg, _extra())
     route, key = _jev_key()
     row = {"ts": round(time.time()), "kind": "task", "task": task.get("index")}
     try:
@@ -456,7 +450,8 @@ def _route_task(task: dict, cands: dict, default: dict) -> dict:
     _log({**row, "model": p["choice"], "effort": p["effort"], "confidence": round(p["confidence"], 3),
           "runner_up": p["runner_up"], "jev_ms": r.ms, "jev_tokens": r.usage.get("input_tokens")})
     return {"provider": c["provider"], "model": c["model"], "reasoning_effort": p["effort"],
-            "label": f"jev {round(p['confidence'] * 100)}%{runner}"}
+            "label": f"jev {round(p['confidence'] * 100)}%{runner}"
+                     + (f" · 잔량 {router.LOW_QUOTA}% 미만 제외: {', '.join(sorted(skipped))}" if skipped else "")}
 
 
 # ── tool: allowed-model list (first-setup picker, status) ─────────────────────
