@@ -65,8 +65,9 @@ def _set(key: str, value) -> None:
 
 
 def _env(name: str):
-    from hermes_cli.config import get_env_value  # profile-scoped environ, then $HERMES_HOME/.env
-    return get_env_value(name)
+    # .env first: a key saved after the process started must beat a stale/empty value inherited in os.environ
+    from hermes_cli.config import get_env_value_prefer_dotenv
+    return get_env_value_prefer_dotenv(name)
 
 
 def _jev_key() -> tuple:

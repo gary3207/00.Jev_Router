@@ -11,7 +11,8 @@ KEY = {"value": None}
 # Stub the two Hermes modules _aa_status touches so the test runs without a Hermes install.
 sys.modules["hermes_constants"] = types.SimpleNamespace(get_hermes_home=lambda: Path("/hh"))
 sys.modules.setdefault("hermes_cli", types.ModuleType("hermes_cli"))
-sys.modules["hermes_cli.config"] = types.SimpleNamespace(get_env_value=lambda k: KEY["value"] if k == "AA_API_KEY" else None)
+sys.modules["hermes_cli.config"] = types.SimpleNamespace(
+    get_env_value_prefer_dotenv=lambda k: KEY["value"] if k == "AA_API_KEY" else None)
 
 _spec = importlib.util.spec_from_file_location("jevr_pkg", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
 plugin = importlib.util.module_from_spec(_spec)
