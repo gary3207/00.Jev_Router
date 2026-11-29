@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 reports/
+# graphify-context sync cache (generated)
+source/.graphify-cache/
