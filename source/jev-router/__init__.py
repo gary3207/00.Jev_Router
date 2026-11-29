@@ -298,7 +298,7 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     if agent is not None:
         provider, model = str(agent.provider or ""), str(agent.model or "")
     live = f"{provider}/{model}"
-    data.update(provider=provider, session_model=model, from_key=live)  # what the session ran before this turn
+    data.update(provider=provider, session_model=model)
     if not model:
         data["skip"] = "세션 모델 알 수 없음"
         return
@@ -306,6 +306,7 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     if s.get("agent_key") != live:  # first turn, or the user changed the model by hand: this is the new baseline
         s.update(base=live, current=None, agent_key=live)
     data["session_model"] = s["base"].split("/", 1)[1]
+    data["from_key"] = s["current"] or live  # the model that ran last turn: what this turn switches from
     effort_cfg = _effort()
     aa = _aa(block=False)
     cands = {router.key(c): c for c in router.load(_config_path())}
@@ -334,7 +335,8 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     except jevmod.JevError as exc:
         data["error"] = exc.reason()
         return
-    d = pol.decide(r.answers, keys, current, ms=r.ms)
+    prices = {k: router.price(k.split("/", 1)[1], aa, effort_cfg) for k in keys}
+    d = pol.decide(r.answers, keys, current, ms=r.ms, prices=prices, prefix=s.get("prefix", 0))
     target_provider, target = d.key.split("/", 1)
     if agent is not None and target_provider != provider:
         try:
@@ -402,6 +404,9 @@ def on_post_api_request(**kw):
     if not data or "provider" not in data:
         return None
     usage = kw.get("usage") or {}
+    s = _session.get(str(kw.get("session_id") or ""))
+    if s and usage.get("prompt_tokens"):
+        s["prefix"] = int(usage["prompt_tokens"])  # what the session cache now holds: the cost of a switch
     call = int(kw.get("api_call_count") or 1)
     d = data.get("decision")
     data["ran"] = kw.get("response_model") or kw.get("model")

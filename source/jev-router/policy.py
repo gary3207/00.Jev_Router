@@ -16,6 +16,10 @@ CONT_HOLD = 0.50     # continuation >= 0.50 -> never step down
 STAKES_FLOOR = 0.80  # stakes >= 0.80 -> never step down, effort at least medium
 POLICY_ID = f"d{DOWN_MASS}-u{UP_MASS}-c{CONT_HOLD}-s{STAKES_FLOOR}"
 CAP_CHARS = 2000
+CACHE_READ_RATIO = 0.1    # same as report.py: cache read at 10% of input
+CACHE_WRITE_RATIO = 1.25  # same as report.py: cache write at 125% of input
+SWITCH_HORIZON = 5        # shortcut: turns a new model is expected to stay; a step-down must repay its cache rewrite
+                          # within this many turns. Upgrade by measuring switch durations in usage.jsonl
 
 EFFORT_LEVELS = [
     "Answer directly; no deliberation needed.",
@@ -104,8 +108,9 @@ class Decision:
         return " · ".join(parts)
 
 
-def decide(answers: dict, ladder: list, current: int, ms: int = 0) -> Decision:
-    """Main-turn policy. ``current`` = index of the model that ran the previous turn (None = not on the ladder)."""
+def decide(answers: dict, ladder: list, current: int, ms: int = 0, prices: dict = None, prefix: int = 0) -> Decision:
+    """Main-turn policy. ``current`` = index of the model that ran the previous turn (None = not on the ladder).
+    ``prices`` {key: [input, output] US$/Mtok} and ``prefix`` (tokens in the session cache) enable the switch-cost gate."""
     p_raw = answers["model"]["probabilities"]
     probs = [float(p_raw.get(k, 0.0)) for k in ladder]
     n = len(ladder)
@@ -133,6 +138,13 @@ def decide(answers: dict, ladder: list, current: int, ms: int = 0) -> Decision:
         tier = max(tier, current)
         tags.append("위험")
         effort = EFFORTS[max(EFFORTS.index(effort), 1)]
+    pc, pn = (prices or {}).get(ladder[current]), (prices or {}).get(ladder[tier])
+    if tier < current and prefix and pc and pn:  # step-down only: quality step-ups are never blocked by cost
+        saved = prefix * (pc[0] - pn[0]) * CACHE_READ_RATIO / 1e6  # per turn: the prefix read cheaper
+        rewrite = prefix * pn[0] * CACHE_WRITE_RATIO / 1e6        # once: the prefix written to the new model's cache
+        if saved * SWITCH_HORIZON < rewrite:
+            tier = current
+            tags.append("전환비용 유지")
     if tier == current and asked != current and "이어감" not in tags:
         tags.append(f"유지(Jev:{ladder[asked].split('/', 1)[-1]})")
     return Decision(ladder=list(ladder), tier=tier, effort=effort, asked=asked, probs=probs, cont=cont,

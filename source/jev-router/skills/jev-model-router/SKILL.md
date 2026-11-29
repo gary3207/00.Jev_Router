@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.6.1
+version: 0.6.2
 author: gary3207
 license: MIT
 ---

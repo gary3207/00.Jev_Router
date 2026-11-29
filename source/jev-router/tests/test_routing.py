@@ -124,6 +124,22 @@ class PolicyTest(unittest.TestCase):
         d = pol.decide(answers({"a/weak": 0.3, "a/mid": 0.2, "a/strong": 0.5}, effort=3), self.L, current=0)
         self.assertEqual((d.key, d.effort), ("a/strong", "xhigh"))
 
+    def test_step_down_must_repay_cache_rewrite(self):
+        prices = {"a/weak": [1, 5], "a/mid": [2, 10], "a/strong": [5, 25]}
+        # mid saves 0.3/turn x 5 turns = 1.5 < rewrite 2.5 at a 1M prefix: stay on strong
+        d = pol.decide(answers({"a/mid": 0.9, "a/weak": 0.05}), self.L, current=2, prices=prices, prefix=1_000_000)
+        self.assertEqual((d.key, d.tags), ("a/strong", ["전환비용 유지", "유지(Jev:mid)"]))
+        # weak saves 0.4/turn x 5 = 2.0 >= rewrite 1.25: switch
+        d = pol.decide(answers({"a/weak": 0.9}), self.L, current=2, prices=prices, prefix=1_000_000)
+        self.assertEqual(d.key, "a/weak")
+        # without prices or prefix (first turn) the gate is off
+        self.assertEqual(pol.decide(answers({"a/mid": 0.9, "a/weak": 0.05}), self.L, current=2).key, "a/mid")
+
+    def test_step_up_not_blocked_by_cost(self):
+        prices = {"a/weak": [1, 5], "a/mid": [2, 10], "a/strong": [5, 25]}
+        d = pol.decide(answers({"a/strong": 0.9}), self.L, current=0, prices=prices, prefix=10_000_000)
+        self.assertEqual(d.key, "a/strong")
+
     def test_pick_task(self):
         p = pol.pick_task(answers({"a/weak": 0.1, "a/mid": 0.6, "a/strong": 0.3}, effort=2), self.L)
         self.assertEqual((p["choice"], p["runner_up"], p["effort"]), ("a/mid", "a/strong", "high"))
@@ -242,6 +258,16 @@ class CrossProviderTest(Base):
         self._collect_pre_llm_call_context(agent, "now review the architecture", "t2")
         self.assertEqual(agent.switched[-1][:2], ("anthropic", "claude-opus-5-5"))
         self.assertEqual(plugin._session["s1"]["base"], "anthropic/claude-opus-5-5")
+        self.assertEqual(plugin._turn["t2"]["from_key"], "openai-codex/gpt-6-sol")  # the model that ran last turn
+
+    def test_from_key_is_last_model_run_when_agent_not_moved(self):
+        self.save("anthropic/claude-haiku-5-5", "anthropic/claude-opus-5-5")
+        agent = FakeAgent("anthropic", "claude-opus-5-5")  # same provider: the agent object keeps opus
+        self.reply = answers({"anthropic/claude-haiku-5-5": 0.9})
+        self._collect_pre_llm_call_context(agent, "x", "t1")
+        self._collect_pre_llm_call_context(agent, "y", "t2")
+        self.assertEqual(plugin._turn["t1"]["from_key"], "anthropic/claude-opus-5-5")
+        self.assertEqual(plugin._turn["t2"]["from_key"], "anthropic/claude-haiku-5-5")
 
     def test_failed_switch_leaves_turn_on_live_model(self):
         self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
