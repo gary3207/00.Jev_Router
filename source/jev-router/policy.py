@@ -105,7 +105,7 @@ class Decision:
 
 
 def decide(answers: dict, ladder: list, current: int, ms: int = 0) -> Decision:
-    """Main-turn policy. ``current`` = index of the model that ran the previous turn."""
+    """Main-turn policy. ``current`` = index of the model that ran the previous turn (None = not on the ladder)."""
     p_raw = answers["model"]["probabilities"]
     probs = [float(p_raw.get(k, 0.0)) for k in ladder]
     n = len(ladder)
@@ -115,6 +115,7 @@ def decide(answers: dict, ladder: list, current: int, ms: int = 0) -> Decision:
     effort, score = effort_of(answers)
     tags: list = []
 
+    current = asked if current is None else current  # the previous model is not on the ladder: no hysteresis
     tier = current
     if cont < CONT_HOLD and stakes < STAKES_FLOOR:
         for t in range(current - 1, -1, -1):

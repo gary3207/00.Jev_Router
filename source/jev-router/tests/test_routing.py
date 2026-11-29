@@ -202,6 +202,59 @@ class MainTurnTest(Base):
         self.assertEqual(plugin._turn, {})
 
 
+class FakeAgent:
+    def __init__(self, provider, model):
+        self.session_id, self.provider, self.model, self.base_url, self.api_key = "s1", provider, model, "u", "k"
+        self.switched = []
+
+    def switch_model(self, new_model, new_provider, **kw):
+        self.switched.append((new_provider, new_model, kw["api_mode"]))
+        self.provider, self.model = new_provider, new_model
+
+
+def _switch(raw_input, explicit_provider, **_):
+    return types.SimpleNamespace(success=True, new_model=raw_input, target_provider=explicit_provider, api_key="",
+                                 base_url="https://x", api_mode="codex_responses", runtime_capabilities=None)
+
+
+sys.modules["hermes_cli.model_switch"] = types.SimpleNamespace(switch_model=_switch)
+
+
+class CrossProviderTest(Base):
+    def _collect_pre_llm_call_context(self, agent, text, turn_id):  # name of the Hermes frame the plugin looks for
+        plugin.on_pre_llm_call(session_id="s1", turn_id=turn_id, user_message=text, platform="desktop")
+
+    def test_switches_provider_before_request_and_keeps_baseline(self):
+        self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+        agent = FakeAgent("anthropic", "claude-opus-5-5")
+        self.reply = answers({"openai-codex/gpt-6-sol": 0.9, "anthropic/claude-opus-5-5": 0.1}, effort=0)
+        self._collect_pre_llm_call_context(agent, "build me a parser", "t1")
+        self.assertEqual(list(self.asked[0][1]["model"]["criteria"]),  # every allowed provider, weakest -> strongest
+                         ["anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol", "anthropic/claude-opus-5-5"])
+        self.assertEqual(agent.switched, [("openai-codex", "gpt-6-sol", "codex_responses")])
+        out = plugin.on_llm_request(turn_id="t1", session_id="s1", provider="openai-codex", model="gpt-6-sol",
+                                    request={"model": "gpt-6-sol"}, api_call_count=1, api_mode="codex_responses")
+        self.assertEqual((out["request"]["model"], out["request"]["reasoning"]["effort"]), ("gpt-6-sol", "low"))
+        self.assertEqual(len(self.asked), 1)  # the middleware reuses the pre_llm_call decision
+        self.assertEqual(plugin._turn["t1"]["p_base"], [5, 25])  # cost baseline stays the session's own model
+        # next turn starts on the switched agent: same baseline, hysteresis from gpt-6-sol, back to anthropic
+        self.reply = answers({"anthropic/claude-opus-5-5": 0.9, "openai-codex/gpt-6-sol": 0.1})
+        self._collect_pre_llm_call_context(agent, "now review the architecture", "t2")
+        self.assertEqual(agent.switched[-1][:2], ("anthropic", "claude-opus-5-5"))
+        self.assertEqual(plugin._session["s1"]["base"], "anthropic/claude-opus-5-5")
+
+    def test_failed_switch_leaves_turn_on_live_model(self):
+        self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+        agent = FakeAgent("anthropic", "claude-opus-5-5")
+        agent.switch_model = lambda **kw: (_ for _ in ()).throw(ValueError("no base_url"))
+        self.reply = answers({"openai-codex/gpt-6-sol": 0.9})
+        self._collect_pre_llm_call_context(agent, "x", "t1")
+        self.assertNotIn("decision", plugin._turn["t1"])
+        self.assertIn("provider 전환 실패", plugin._turn["t1"]["error"])
+        self.assertIsNone(plugin.on_llm_request(turn_id="t1", session_id="s1", provider="anthropic",
+                                                request={"model": "claude-opus-5-5"}))
+
+
 class BackendTest(Base):
     def test_routes_task_with_effort_across_providers(self):
         self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")

@@ -4,7 +4,7 @@ TypeSafe **Jev**가 **사용자가 허용한 모델** 중에서 모델과 reason
 
 | 대상 | 방식 | 모델 범위 |
 |---|---|---|
-| **메인 대화의 매 턴** (0.5.0) | `pre_llm_call` hook이 사용자 메시지를 저장 → `llm_request` middleware가 턴마다 1회 Jev를 HTTP로 호출해 요청의 `model`/`effort`만 바꿈 | 세션 provider 안의 허용 모델 + 세션 모델 |
+| **메인 대화의 매 턴** | `pre_llm_call` hook이 턴마다 1회 Jev를 HTTP로 호출 → 다른 provider가 뽑히면 세션 agent를 그 provider로 옮김(0.6.0, [아래](#메인-턴의-provider-전환-060)) → `llm_request` middleware가 `model`/`effort` 적용 | 모든 허용 모델(provider 혼합) + 세션 모델 |
 | **하위 에이전트 작업** (`delegate_task`) | delegation backend `jev`(`delegation.backend: jev`)가 작업마다 Jev를 호출해 provider·model·effort를 지정 | 모든 허용 모델(provider 혼합) |
 
 Jev에는 모델마다 **Artificial Analysis(AA) 벤치마크·가격**과 **구독 잔량**을 함께 보냅니다. 메인 턴은 [okjpg/jev-hermes-router](https://github.com/okjpg/jev-hermes-router)(MIT)의 방식을 가져왔습니다(아래 출처).
@@ -28,6 +28,35 @@ Jev에는 모델마다 **Artificial Analysis(AA) 벤치마크·가격**과 **구
 | `/jev context on\|off` | 직전 사용자 메시지 2개를 Jev에 보낼지 여부 |
 | `/jev report [기간]` | 사용 리포트 |
 
+## 메인 턴의 provider 전환 (0.6.0)
+
+0.5.0까지 메인 턴은 **세션 provider 안에서만** 모델을 바꿀 수 있었습니다. middleware는 이미 만들어진 요청의 `model` 문자열만 바꿀 수 있고, API 클라이언트·인증·`api_mode`는 provider에 묶여 있기 때문입니다. 0.6.0부터는 Jev가 다른 provider의 모델을 고르면 세션 agent를 그 provider로 옮깁니다. 예를 들어 Anthropic 세션에서 Jev가 `openai-codex/gpt-6.2-sol`을 고르면 그 턴은 Codex로 실행됩니다.
+
+### 동작 순서
+```
+pre_llm_call (요청을 만들기 전)
+  1. 턴 루프의 프레임에서 세션 agent를 찾음
+  2. 허용 모델 전체 + 현재 모델 + 세션 원래 모델을 AA 지능 지수 순으로 정렬해 Jev에 질문
+  3. 고른 모델이 다른 provider면 hermes_cli.model_switch.switch_model()로 인증·base_url·api_mode를 해석하고
+     agent.switch_model()로 클라이언트를 다시 만듦 (/model 명령과 같은 경로)
+llm_request middleware
+  4. 이미 내려진 결정을 읽어 요청의 model/effort만 적용 (같은 턴의 도구 호출 반복은 Jev를 다시 부르지 않음)
+```
+
+### 규칙
+- **후보**: 허용 목록(`candidates.json`) 전체 + 지금 실행 중인 모델 + 세션이 처음 시작한 모델. 후보에 AA 점수가 없는 모델이 하나라도 있으면 그 턴은 라우팅하지 않고 표시줄에 사유를 남깁니다.
+- **잔량**: 어떤 provider의 잔량이 20% 미만이면 다른 provider에 여유가 있을 때 후보에서 뺍니다. 모두 부족하거나 잔량을 모르면 전부 유지합니다. 잔량 정보는 Jev에도 모델별로 전달됩니다.
+- **비용 기준선**: `/jev report`의 비교 기준은 provider를 옮겨 다녀도 **세션이 처음 시작한 모델**입니다. 사용자가 `/model`로 직접 바꾸면 그 모델이 새 기준이 되고, 이어가기 판단도 새로 시작합니다.
+- **이어가기**: 직전 결정이 후보에서 빠졌다면(예: 잔량 부족) 이어가기 규칙 없이 Jev의 1순위를 따릅니다.
+- **fail-open**: 전환이 실패하면 Hermes가 되돌리고, 그 턴은 원래 모델로 실행하며 표시줄에 `⚠️ 라우팅 안 됨 · provider 전환 실패(...)`를 남깁니다.
+- **agent를 못 찾을 때**: 0.5.0 방식(세션 provider 안 라우팅)으로 자동 복귀합니다. 이때 후보는 세션 provider 모델로 한정됩니다.
+
+### 알아둘 점
+- **Hermes 비공개 내부에 의존합니다.** hook에는 agent가 전달되지 않아 `_collect_pre_llm_call_context` 프레임에서 찾습니다. 이 함수 이름이 바뀌면 위의 복귀 경로로 동작하며, Hermes가 hook에 agent를 넘겨주게 되면 `_find_agent`를 그 방식으로 바꿔야 합니다.
+- **provider를 옮길 때마다 시스템 프롬프트와 prompt cache가 새로 만들어집니다.** 이어가는 말은 모델을 유지하는 기존 규칙이 이 비용을 줄입니다. 자주 오가는지는 `/jev report`로 확인하세요.
+- **긴 대화 중간의 전환은 충분히 시험하지 않았습니다.** Anthropic의 서명된 thinking 블록과 Codex의 암호화된 reasoning 항목이 섞인 긴 기록, 도구 호출이 많이 쌓인 기록에서 전환하는 경우입니다.
+- **이미 떠 있는 Hermes에는 재시작 후 적용됩니다.** 플러그인 코드는 프로세스 시작 시 한 번 읽습니다.
+
 ## 구성
 
 ```
@@ -39,8 +68,9 @@ source/jev-router/
   report.py                  usage.jsonl 리포트 (단독 실행 가능: python3 report.py --window 7d)
   widget.html                허용 모델 체크 화면 템플릿
   skills/jev-model-router/   번들 Skill
-  tests/                     단위 테스트
-source/jev-router-live-check.py  실제 Hermes 런타임 점검 스크립트(임시 HERMES_HOME, Jev는 가짜 응답)
+  tests/                     단위 테스트 (provider 전환 포함)
+source/jev-router-live-check.py          실제 Hermes 런타임 점검 스크립트(임시 HERMES_HOME, Jev는 가짜 응답)
+source/jev-router-cross-provider-check.py  provider 전환 실사용 점검(진짜 계정·Jev 키로 턴 2회 실행)
 ```
 
 API 키, Hermes 설정, 대화 DB, 허용 목록(`candidates.json`), 사용 기록은 저장소에 포함하지 않습니다.
@@ -118,16 +148,28 @@ HERMES_HOME=$(mktemp -d) <hermes python> -I -c "import sys,runpy; sys.path.inser
 ```
 `<hermes python>`과 `<hermes-agent>`는 `hermes --print-runtime-command python` 출력에 나오는 경로입니다.
 
+provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만들어 턴을 실행하므로 소량의 토큰을 씁니다.
+```text
+<hermes python> -I source/jev-router-cross-provider-check.py [provider/모델]   # 기본: anthropic/claude-opus-5-5
+```
+출력의 `provider`·`model`·`api_mode`가 시작 값과 달라지면 전환된 것입니다. 데스크톱·CLI의 채팅은 이미 떠 있는 Hermes 프로세스에서 돌기 때문에, 이 방식은 플러그인을 고친 뒤 재시작 없이 확인할 수 있습니다.
+
 ## 제약과 위험
-- **메인 턴은 세션 provider를 바꿀 수 없습니다.** middleware는 요청 내용만 바꿀 수 있고, API 클라이언트는 세션 provider에 묶여 있습니다. provider를 섞어 쓰는 것은 하위 에이전트 경로에서만 가능합니다.
+- **메인 턴의 provider 전환은 Hermes 비공개 내부에 의존합니다.** 자세한 내용과 복귀 경로는 [메인 턴의 provider 전환](#메인-턴의-provider-전환-060)을 보세요.
 - **모델을 바꾸면 prompt cache가 다시 만들어집니다.** 이어가는 말에서 모델을 유지하는 규칙은 이 비용을 줄이려는 장치입니다. 리포트는 이 손실을 비용에 포함합니다.
 - **context 한도는 확인하지 않습니다.** 대화가 길 때 context가 작은 모델로 낮추면 한도를 넘을 수 있습니다.
 - **세션 기록과 실제 모델이 다를 수 있습니다.** Hermes 세션 기록에는 세션 모델이 남습니다. 실제로 쓴 모델은 `usage.jsonl`과 표시줄로 확인합니다.
 - **AA 점수가 없으면 메인 턴을 라우팅하지 않습니다.** 메인 턴 후보(세션 모델 포함) 중 AA 점수가 없는 모델이 있으면 표시줄에 사유를 남기고 넘어갑니다.
-- **비공개 Hermes 함수를 씁니다.** `list_authenticated_providers`(모델 목록과 저장 시 검증), `_get_anthropic_max_output`, `_is_pre_thinking_haiku`(Anthropic 요청 조정)입니다. validate에서 경고가 나오고, Hermes가 업데이트되면 깨질 수 있습니다. 깨지더라도 Anthropic 쪽 두 함수는 안전한 기본값으로 대체됩니다.
+- **비공개 Hermes 함수를 씁니다.** `list_authenticated_providers`(모델 목록과 저장 시 검증), `_get_anthropic_max_output`, `_is_pre_thinking_haiku`(Anthropic 요청 조정), `hermes_cli.model_switch.switch_model`·`agent.switch_model`(provider 전환)입니다. validate에서 경고가 나오고, Hermes가 업데이트되면 깨질 수 있습니다. 깨지더라도 Anthropic 쪽 두 함수는 안전한 기본값으로 대체됩니다.
 - **하위 에이전트는 사용자에게 질문할 수 없습니다.** backend 설명이 `NEEDS_INPUT:` 규칙을 context에 넣도록 안내합니다. 결과가 `NEEDS_INPUT`으로 시작하면 부모 세션이 사용자에게 물어본 뒤 다시 실행합니다.
 - **AA 데이터 출처를 표기해야 합니다.** AA 데이터는 Artificial Analysis 것이므로 외부에 공개할 때는 출처를 밝혀야 합니다.
 - **복원 가능 ≠ 동작 보장.** 저장소를 복원할 수 있다고 해서 새 PC에서 로그인, 키 설정, 실제 라우팅까지 성공한다는 보장은 아닙니다.
+
+## 변경 이력
+| 버전 | 내용 |
+|---|---|
+| 0.6.0 | 메인 턴이 provider를 넘나듦(허용 모델 전체가 후보). 잔량 20% 미만 provider 제외를 메인 턴에도 적용. 세션 시작 모델을 비용 기준선으로 유지. 후보에서 빠진 직전 모델은 이어가기 규칙 없이 처리 |
+| 0.5.x | 턴마다 메인 세션 라우팅(okjpg 정책, HTTP Jev, effort, 사용 기록, 리포트, `/jev`), delegation backend `jev`, provider별 잔량 캐시, `.env` 우선 키 읽기 |
 
 ## 출처
 `jev.py`, `policy.py`의 메인 턴 판단 규칙, `report.py`의 비용 계산, `_apply_anthropic_effort`는 okjpg/jev-hermes-router(MIT License, Copyright (c) 2026 Bruno Okamoto)에서 가져와 수정했습니다. 원 라이선스 전문은 `THIRD_PARTY_NOTICES.md`에 있습니다.

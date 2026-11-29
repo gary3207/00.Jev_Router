@@ -1,9 +1,10 @@
 """jev-router: TypeSafe Jev picks the model for every main-session turn and every subagent task, from the models
 the user allowed, using Artificial Analysis benchmarks and live subscription quota.
 
-  main turn   pre_llm_call stores the user text; llm_request middleware asks Jev once per turn (HTTP) and swaps
-              model/effort inside the session's provider; post_api_request logs what ran; transform_llm_output adds
-              a one-line header. Fails open: any error leaves the turn unchanged.
+  main turn   pre_llm_call asks Jev once per turn (HTTP) over every allowed provider and moves the live agent to the
+              chosen provider like /model; llm_request middleware applies model/effort (and asks Jev itself, within
+              the session provider, when the agent cannot be found); post_api_request logs what ran;
+              transform_llm_output adds a one-line header. Fails open: any error leaves the turn unchanged.
   subagents   delegation backend "jev" (delegation.backend: jev): delegate_task asks Jev per task and runs the
               child on the chosen provider/model/effort. Jev failure -> the default delegation route.
   /jev        status, setup, doctor, on/off, quiet, context on/off, report.
@@ -15,6 +16,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -230,66 +232,123 @@ def on_pre_llm_call(**kw):
         s["recent"] = (s["recent"] + [text])[-2:]
         for k in list(_turn)[: max(0, len(_turn) - _MAX_TURNS)]:
             _turn.pop(k, None)
+    # The provider can only change before the request is built, so with a live agent decide (and switch) now.
+    agent = _find_agent(session_id)
+    if agent is not None:
+        _guarded_decide(_turn[turn_id], session_id, agent=agent)
     return None
 
 
+def _find_agent(session_id: str):
+    """The session's live agent. Hooks get no agent handle, so look for the turn loop's frame (the hook may run on a
+    timeout worker thread, hence every thread). shortcut: private function name; if Hermes renames it we get None and
+    fall back to same-provider routing in the middleware. Upgrade when Hermes passes the agent to plugins."""
+    for frame in sys._current_frames().values():
+        while frame is not None:
+            if frame.f_code.co_name == "_collect_pre_llm_call_context":
+                a = frame.f_locals.get("agent")
+                if getattr(a, "session_id", None) == session_id and hasattr(a, "switch_model"):
+                    return a
+            frame = frame.f_back
+    logger.debug("jev-router: live agent not found; routing stays inside the session provider")
+    return None
+
+
+def _switch_provider(agent, provider: str, model: str) -> None:
+    """Move the live agent to another provider like `/model` does (client, credentials, api_mode rebuilt; a failed
+    switch is rolled back by Hermes and raises). shortcut: private Hermes helpers; revisit on Hermes updates."""
+    from hermes_cli.model_switch import switch_model
+    r = switch_model(raw_input=model, current_provider=agent.provider, current_model=agent.model,
+                     current_base_url=agent.base_url or "", current_api_key=agent.api_key or "",
+                     explicit_provider=provider)
+    if not r.success:
+        raise RuntimeError(r.error_message or "switch refused")
+    agent.switch_model(new_model=r.new_model, new_provider=r.target_provider, api_key=r.api_key,
+                       base_url=r.base_url, api_mode=r.api_mode, capabilities=r.runtime_capabilities)
+
+
 def on_llm_request(**kw):
-    """Swap model/effort inside the session's provider. Returns None (request untouched) on any doubt."""
+    """Apply model/effort (decided in pre_llm_call, else here within the session's provider). Returns None (request untouched) on any doubt."""
     data = _turn.get(str(kw.get("turn_id") or ""))
     if not data:
         return None
-    if "decision" in data:  # later calls of the same turn (tool loop, retries) reuse the decision
-        return _apply(kw, data)
-    if "error" in data or "skip" in data:
-        return None
+    if "decision" not in data:
+        if "error" in data or "skip" in data:
+            return None
+        provider = str(kw.get("provider") or "")
+        model = str((kw.get("request") or {}).get("model") or kw.get("model") or "")
+        _guarded_decide(data, str(kw.get("session_id") or ""), provider=provider, model=model)
+        if "decision" not in data:
+            return None
+    return _apply(kw, data)  # later calls of the same turn (tool loop, retries) reuse the decision
+
+
+def _guarded_decide(data: dict, session_id: str, agent=None, provider: str = "", model: str = "") -> None:
     try:
-        return _decide_turn(kw, data)
+        _decide_turn(data, session_id, agent, provider, model)
     except Exception as exc:  # never break the turn
+        data.pop("decision", None)
         data["error"] = f"plugin: {type(exc).__name__}"
-        logger.debug("jev-router turn routing failed", exc_info=True)
-        return None
+        logger.warning("jev-router turn routing failed: %s", exc, exc_info=True)
 
 
-def _decide_turn(kw: dict, data: dict):
-    provider = str(kw.get("provider") or "")
-    session_model = str((kw.get("request") or {}).get("model") or kw.get("model") or "")
-    data.update(provider=provider, session_model=session_model)
-    if not session_model:
+def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) -> None:
+    """Ask Jev and store data["decision"]. With a live agent the ladder spans every allowed provider and the agent is
+    moved to the chosen one; without it only the session provider's models are offered."""
+    if agent is not None:
+        provider, model = str(agent.provider or ""), str(agent.model or "")
+    live = f"{provider}/{model}"
+    data.update(provider=provider, session_model=model)
+    if not model:
         data["skip"] = "세션 모델 알 수 없음"
-        return None
+        return
+    s = _session.setdefault(session_id, {"recent": [], "current": None})
+    if s.get("agent_key") != live:  # first turn, or the user changed the model by hand: this is the new baseline
+        s.update(base=live, current=None, agent_key=live)
+    data["session_model"] = s["base"].split("/", 1)[1]
     effort_cfg = _effort()
     aa = _aa(block=False)
-    cands = [c for c in router.load(_config_path()) if c["provider"] == provider]
-    session_c = {"provider": provider, "model": session_model}
-    if session_model and router.key(session_c) not in {router.key(c) for c in cands}:
-        cands.append(session_c)  # the session model is always allowed: it is what would run anyway
-    ladder, missing = router.ladder(cands, aa, effort_cfg)
+    cands = {router.key(c): c for c in router.load(_config_path())}
+    for k in (live, s["base"]):  # the live and the session's own model are always allowed
+        cands.setdefault(k, dict(zip(("provider", "model"), k.split("/", 1))))
+    if agent is None:  # no agent to move: only the request's model can change
+        cands = {k: c for k, c in cands.items() if c["provider"] == provider}
     if len(cands) < 2:
         data["skip"] = f"{provider} 허용 모델 1개 이하"
-        return None
+        return
+    ladder, missing = router.ladder(list(cands.values()), aa, effort_cfg)
     if missing:
         data["skip"] = "AA 점수 없음: " + ", ".join(m.split("/", 1)[-1] for m in missing)
-        return None
-    keys = [router.key(c) for c in ladder]
-    usage = _usage([provider], block=False)
-    facts = router.options(ladder, aa, usage, effort_cfg, _extra())
-    options = {k: facts[k] for k in keys}  # weakest -> strongest
-    s = _session.get(str(kw.get("session_id") or "")) or {}
-    current = keys.index(s["current"]) if s.get("current") in keys else keys.index(router.key(session_c))
+        return
+    usage = _usage({c["provider"] for c in ladder}, block=False)
+    kept = router.drop_low_quota({router.key(c): c for c in ladder}, usage)
+    ladder = [c for c in ladder if router.key(c) in kept]
+    keys = [router.key(c) for c in ladder]  # weakest -> strongest
+    options = router.options(ladder, aa, usage, effort_cfg, _extra())
+    cur = s.get("current")
+    current = keys.index(cur) if cur in keys else keys.index(live) if live in keys else None
     route, key = _jev_key()
     try:
         r = jevmod.ask(data["state"], pol.turn_questions(options), key=key, route=route,
                        timeout=float(_cfg("timeout_s", TURN_TIMEOUT)))
     except jevmod.JevError as exc:
         data["error"] = exc.reason()
-        return None
+        return
     d = pol.decide(r.answers, keys, current, ms=r.ms)
+    target_provider, target = d.key.split("/", 1)
+    if agent is not None and target_provider != provider:
+        try:
+            _switch_provider(agent, target_provider, target)
+        except Exception as exc:  # rolled back by Hermes: the turn runs on the live model
+            data["error"] = f"provider 전환 실패({target_provider}): {str(exc)[:80]}"
+            return
+        provider = str(agent.provider or "")
+        data["provider"] = provider
     data.update(decision=d, jev_ms=r.ms, jev_tokens=r.usage.get("input_tokens"),
-                p_run=router.price(d.key.split("/", 1)[1], aa, effort_cfg),
-                p_base=router.price(session_model, aa, effort_cfg))
-    if "recent" in s:
-        s["current"], s["last"] = d.key, data
-    return _apply(kw, data)
+                p_run=router.price(target, aa, effort_cfg),
+                p_base=router.price(data["session_model"], aa, effort_cfg))
+    s["current"], s["last"] = d.key, data
+    s["agent_key"] = f"{agent.provider}/{agent.model}" if agent is not None else live
 
 
 def _apply(kw: dict, data: dict):

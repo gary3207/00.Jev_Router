@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.5.0
+version: 0.6.0
 author: gary3207
 license: MIT
 ---
@@ -11,7 +11,7 @@ license: MIT
 TypeSafe Jev picks the model and reasoning effort from the models the user allowed, using Artificial Analysis (AA)
 benchmark scores, price and live subscription quota. It works in two places, with no tool calls from you:
 
-- **Main turns**: once `/jev setup` has run, every user turn is routed inside the session's provider (header line
+- **Main turns**: once `/jev setup` has run, every user turn is routed across all allowed providers (the live agent is switched like `/model`) (header line
   `⚙️ <model> · effort <e> · <conf>%` above the reply). Follow-ups keep the model; risky work never steps down.
 - **Subagents**: with `delegation.backend: jev`, every `delegate_task` task is routed to any allowed provider/model
   with its own effort. Just call `delegate_task` normally (parallel `tasks`, `output_schema` all work).
@@ -91,6 +91,6 @@ job in the plugin README (step 5): `--no-agent --script jev_report.py`, delivere
   default delegation route. A header `⚠️ 라우팅 안 됨 · ...` means the main turn kept the session model. Report it.
 - `delegate_task` refusing `jev_model` means the session's tools were built for another backend: tell the user to
   run `/delegation jev --now` or start `/new`.
-- Main-turn routing stays inside the session's provider; cross-provider picks happen only for subagents.
+- Main-turn routing spans every allowed provider; if Hermes internals change and the agent cannot be found it falls back to the session's provider.
 - Subagents get a subset of tools and no memory. Put required paths and rules in `context`.
 - `jev_router_models action=options` shows what Jev sees for subagent picks; use it to explain a choice.

@@ -1,0 +1,18 @@
+{
+  "cache": "/Users/garylee/Hermes/Projects/00.Agent/00.Jev_Router/source/.graphify-cache/p_27fe2015",
+  "dirty": true,
+  "edges": 488,
+  "extract_seconds": 0.423,
+  "extract_timeout_seconds": 300,
+  "files": 13,
+  "fingerprint": "e7e350d8cd629a203012187026351fb2d657c84eb4e7dc0dc5750722a3e9c74d",
+  "git_head": "24a0fa240792c6955c6940ae889d8fb8e3fd8eac",
+  "graph": "/Users/garylee/Library/CloudStorage/OneDrive-개인/Obsidian/Gary_Hermes/Gary_Hermes/Graphify/Projects/p_27fe2015/graphify-out/graph.json",
+  "graph_bytes": 220050,
+  "graph_hash": "bc6714e6a9fb888b305dccf42c441492a2ffcbe6eb0845b5eed4763883698dc8",
+  "indexed_at": "2026-11-29T00:04:02.412132+00:00",
+  "nodes": 244,
+  "source_present": true,
+  "status": "current",
+  "version": "graphify 0.9.121"
+}
