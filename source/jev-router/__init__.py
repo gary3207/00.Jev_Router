@@ -298,7 +298,7 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     if agent is not None:
         provider, model = str(agent.provider or ""), str(agent.model or "")
     live = f"{provider}/{model}"
-    data.update(provider=provider, session_model=model)
+    data.update(provider=provider, session_model=model, from_key=live)  # what the session ran before this turn
     if not model:
         data["skip"] = "세션 모델 알 수 없음"
         return
@@ -410,6 +410,7 @@ def on_post_api_request(**kw):
           "model": data["ran"], "applied": data.get("applied"), "effort": data.get("applied_effort"),
           "tags": d.tags if d else [], "jev": d.replay_record() if d and call == 1 else None,
           "prompt_tokens": usage.get("prompt_tokens"), "cache_read": usage.get("cache_read_tokens"),
+          "cache_write": usage.get("cache_write_tokens"), "from": data.get("from_key") if call == 1 else None,
           "completion_tokens": usage.get("output_tokens", usage.get("completion_tokens")),
           "p_run": data.get("p_run"), "p_base": data.get("p_base"), "jev_ms": data.get("jev_ms"),
           "jev_tokens": data.get("jev_tokens"), "error": data.get("error"), "skip": data.get("skip")})

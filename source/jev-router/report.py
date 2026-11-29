@@ -7,9 +7,10 @@
 Accounting adapted from okjpg/jev-hermes-router report.py (MIT, Copyright (c) 2026 Bruno Okamoto).
 Subscriptions bill in quota, not tokens, and there is no public quota API, so API list price (from Artificial
 Analysis, written into each row at log time) is the proxy. Per call:
-  actual   = tokens that ran, priced at the model jev-router applied
+  actual   = tokens that ran, priced at the model jev-router applied (cache read 0.1x, cache write 1.25x)
   baseline = the same tokens on the session model, assuming its cache would always be warm
-so switching models pays for the cache it loses: the number is conservative.
+so switching models pays for the cache it loses: the number is conservative. The first call after a switch also
+reports the cache it lost (actual minus the same call on the new model with a warm cache); it is already in actual.
 """
 from __future__ import annotations
 
@@ -25,8 +26,11 @@ WINDOWS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "all": None}
 LABELS = {"24h": "최근 24시간", "7d": "최근 7일", "30d": "최근 30일", "all": "설치 이후 전체"}
 
 
-def _cost(p, fresh: float, cached: float, out: float) -> float:
-    return (fresh * p[0] + cached * p[0] * CACHE_READ_RATIO + out * p[1]) / 1e6
+CACHE_WRITE_RATIO = 1.25  # shortcut: cache write billed at 1.25x input (Anthropic 5m TTL, GPT-5.6+ documented); AA has no write price
+
+
+def _cost(p, fresh: float, cached: float, out: float, written: float = 0.0) -> float:
+    return (fresh * p[0] + written * p[0] * CACHE_WRITE_RATIO + cached * p[0] * CACHE_READ_RATIO + out * p[1]) / 1e6
 
 
 def load(path: Path, since) -> list:
@@ -44,10 +48,11 @@ def load(path: Path, since) -> list:
 
 
 def summarize(rows: list) -> dict:
-    s = {"calls": 0, "turns": 0, "by_model": {}, "switches": 0, "actual": 0.0, "baseline": 0.0, "jev": 0.0,
+    s = {"calls": 0, "turns": 0, "by_model": {}, "switches": 0, "switch_turns": 0, "switch_loss": 0.0,
+         "actual": 0.0, "baseline": 0.0, "jev": 0.0,
          "prompt": 0, "cache": 0, "jev_ms": [], "down": [0, 0.0, 0.0], "up": [0, 0.0, 0.0], "unrouted": 0,
          "unpriced": 0, "tasks": 0, "task_models": {}, "task_fail": 0}
-    prev_prompt, prev_model = {}, {}
+    prev_prompt, prev_key = {}, {}
     for r in rows:
         if r.get("kind") == "task":
             s["tasks"] += 1
@@ -63,25 +68,37 @@ def summarize(rows: list) -> dict:
         if not model:
             s["unrouted"] += 1
             continue
+        key, switched = f"{r.get('provider')}/{model}", False
         if r.get("call") == 1:
+            if "from" in r:  # logged from 0.6.1: what the session ran before this turn
+                switched = bool(r["from"]) and r["from"] != key
+            else:  # older rows: the previous turn's model in this session
+                switched = sess in prev_key and prev_key[sess] != key
+            prev_key[sess] = key
             s["turns"] += 1
             s["by_model"][model] = s["by_model"].get(model, 0) + 1
             s["jev"] += (r.get("jev_tokens") or 0) * JEV_PER_M / 1e6
             if r.get("jev_ms"):
                 s["jev_ms"].append(r["jev_ms"])
-            if sess in prev_model and prev_model[sess] != model:
+            if switched:
                 s["switches"] += 1
-            prev_model[sess] = model
         pt = int(r.get("prompt_tokens") or 0)
         cr = min(int(r.get("cache_read") or 0), pt)
+        cw = min(int(r.get("cache_write") or 0), pt - cr)  # written to the cache this call: write premium
         out = int(r.get("completion_tokens") or 0)
         p_run, p_base = r.get("p_run"), r.get("p_base")
         if p_run and p_base and pt:
-            actual = _cost(p_run, pt - cr, cr, out)
+            new = pt - cr  # not read from cache: written (cw) or plain input
+            actual = _cost(p_run, new - cw, cr, out, cw)
             warm = max(cr, min(prev_prompt.get(sess, 0), pt))  # without jev the session cache stays warm
-            base = _cost(p_base, pt - warm, warm, out)
+            base_new = pt - warm
+            share = cw / new if new else 0.0  # the session model writes its new part at the same rate
+            base = _cost(p_base, base_new * (1 - share), warm, out, base_new * share)
             s["actual"] += actual
             s["baseline"] += base
+            if switched:  # first call after a switch, priced on the same model with the cache it lost
+                s["switch_turns"] += 1
+                s["switch_loss"] += max(0.0, actual - _cost(p_run, base_new * (1 - share), warm, out, base_new * share))
             if p_run != p_base:
                 b = s["down"] if p_run[1] < p_base[1] else s["up"]
                 b[0] += 1
@@ -113,6 +130,8 @@ def render(s: dict, window: str, label: str = "") -> str:
         lines.append(f"소비: {_usd(total)} 상당 (세션 모델 그대로였다면 {_usd(s['baseline'])})")
         lines.append(f"세션 모델 대비 순{'절감' if saving >= 0 else '추가 지출'}: {abs(saving) * 100:.0f}% "
                      "(모델 전환으로 잃은 cache 비용 포함)")
+        if s["switch_turns"]:
+            lines.append(f"  · 모델 전환 {s['switch_turns']}턴에서 잃은 cache: {_usd(s['switch_loss'])} (위 비용에 포함)")
         for sign, (n, actual, base), word in (("↓", s["down"], "낮춤"), ("↑", s["up"], "높임")):
             if n:
                 lines.append(f"  {sign} {n}회 모델 {word}: {_usd(actual)} (세션 모델이면 {_usd(base)})")

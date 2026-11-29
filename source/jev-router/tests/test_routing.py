@@ -332,5 +332,28 @@ class ReportTest(unittest.TestCase):
         self.assertIn("절감", rep.render(s, "24h"))
 
 
+class SwitchCostTest(unittest.TestCase):
+    def test_switch_loses_cache_and_cache_write_costs_more(self):
+        rows = [
+            {"kind": "turn", "session": "x", "call": 1, "applied": "claude-opus-5-5", "provider": "anthropic",
+             "from": None, "p_run": [5, 25], "p_base": [5, 25], "prompt_tokens": 1_000_000, "cache_read": 0,
+             "completion_tokens": 0},
+            {"kind": "turn", "session": "x", "call": 1, "applied": "gpt-6.2-sol", "provider": "openai-codex",
+             "from": "anthropic/claude-opus-5-5", "p_run": [2, 10], "p_base": [5, 25],
+             "prompt_tokens": 1_001_000, "cache_read": 0, "completion_tokens": 0},
+        ]
+        s = rep.summarize(rows)
+        self.assertEqual(s["switch_turns"], 1)
+        # cold on gpt: 1,001,000 tokens at input price; with the 1M warm prefix the same call would cost 0.202
+        self.assertAlmostEqual(s["switch_loss"], 2.002 - 0.202)
+        same = rep.summarize([dict(rows[1], applied="claude-opus-5-5", provider="anthropic")])
+        self.assertEqual(same["switch_turns"], 0)
+        written = rep.summarize([{"kind": "turn", "session": "y", "call": 1, "applied": "claude-opus-5-5",
+                                  "provider": "anthropic", "from": "anthropic/claude-opus-5-5", "p_run": [5, 25],
+                                  "p_base": [5, 25], "prompt_tokens": 1_000_000, "cache_read": 0,
+                                  "cache_write": 1_000_000, "completion_tokens": 0}])
+        self.assertAlmostEqual(written["actual"], 6.25)  # 5 x 1.25
+
+
 if __name__ == "__main__":
     unittest.main()
