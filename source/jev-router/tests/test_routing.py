@@ -330,6 +330,84 @@ class BackendTest(Base):
         self.assertIn("missing_key", route["label"])
 
 
+class LocalTest(Base):
+    LOCAL = "custom/glm-5.3-flash"
+
+    def setUp(self):
+        super().setUp()
+        CONFIG["model_aliases"] = {"local-glm": {"model": "glm-5.3-flash", "provider": "custom",
+                                                 "base_url": "http://127.0.0.1:8080/v1", "api_key": "x"}}
+        sys.modules["hermes_cli.config"].load_config_readonly = lambda: CONFIG  # other test files swap the stub
+        self.lock = HOME / "media-busy"
+        self.lock.unlink(missing_ok=True)
+        plugin._ctx = Ctx(local_alias="local-glm", local_media_lock=str(self.lock))
+        self.slots = [{"is_processing": False}]
+        plugin._slots = lambda base: self.slots
+        self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+
+    def tearDown(self):
+        super().tearDown()
+        CONFIG.pop("model_aliases", None)
+
+    def route(self, tier=None, goal="write tests"):
+        task = {"goal": goal, **({"jev_tier": tier} if tier else {})}
+        return plugin._make_backend().route_task(task, {"model": ""})
+
+    def test_tier_l_goes_local_and_holds_one_slot_until_stop(self):
+        r = self.route("L")
+        self.assertEqual((r["provider"], r["model"], r["base_url"]), ("custom", "glm-5.3-flash",
+                                                                      "http://127.0.0.1:8080/v1"))
+        self.assertEqual(self.asked, [])  # no Jev call
+        self.reply = answers({"anthropic/claude-haiku-5-5": 0.9, "openai-codex/gpt-6-sol": 0.1})
+        r2 = self.route("L", goal="second")  # lease taken by the first task, child not started yet
+        self.assertEqual(r2["model"], "claude-haiku-5-5")
+        self.assertIn("로컬 불가(다른 위임 처리 중)", r2["label"])
+        self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
+        plugin.on_subagent_start(child_goal="write tests", child_session_id="c1")
+        plugin.on_subagent_stop(child_session_id="other")
+        self.assertTrue(plugin._lease_active())
+        plugin.on_subagent_stop(child_session_id="c1")
+        self.assertFalse(plugin._lease_active())
+
+    def test_tier_f_never_local_even_when_quota_low(self):
+        self.quota(anthropic=90, openai_codex=95)
+        self.reply = answers({"anthropic/claude-haiku-5-5": 1.0})
+        r = self.route("F")
+        self.assertEqual(r["provider"], "anthropic")
+        self.assertIn("F 등급", r["label"])
+        self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
+
+    def test_no_tier_jev_decides_with_local_offered(self):
+        self.reply = answers({self.LOCAL: 0.7, "openai-codex/gpt-6-sol": 0.3})
+        r = self.route()
+        self.assertIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
+        self.assertEqual(r["provider"], "custom")
+        self.assertTrue(r["label"].startswith("로컬(jev 70%"))
+
+    def test_low_quota_on_every_provider_goes_local_without_jev(self):
+        self.quota(anthropic=90, openai_codex=95)
+        r = self.route()
+        self.assertEqual((r["provider"], self.asked), ("custom", []))
+        self.assertIn("구독 잔량 부족", r["label"])
+
+    def test_busy_or_down_or_media_falls_back_to_frontier(self):
+        self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
+        for setup, reason in ((lambda: self.slots.__setitem__(0, {"is_processing": True}), "다른 요청 처리 중"),
+                              (lambda: setattr(plugin, "_slots", lambda b: 1 / 0), "서버 응답 없음"),
+                              (lambda: self.lock.write_text("x"), "미디어 작업 중")):
+            setup()
+            r = self.route("L")
+            self.assertEqual(r["provider"], "openai-codex")
+            self.assertIn(reason, r["label"])
+
+    def test_not_configured_is_unchanged(self):
+        plugin._ctx = Ctx()
+        self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
+        self.assertEqual(self.route("L")["provider"], "openai-codex")
+        self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
+
+    quota = BackendTest.quota
+
 class QuotaTest(Base):
     def test_main_turn_call_does_not_hide_subagent_quota(self):
         seen = {"anthropic": {"windows": [{"label": "Current week", "used_percent": 9}]},

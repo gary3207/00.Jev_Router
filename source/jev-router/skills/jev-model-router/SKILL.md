@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.6.2
+version: 0.7.0
 author: gary3207
 license: MIT
 ---
@@ -78,6 +78,26 @@ user asks, for example because models changed or new scores are needed:
    user with `clarify`, then run that task again with what the child already did plus `User answer: ...` in
    `context`.
 4. Report each result's `route` (label = Jev confidence and runner-up, plus the provider/model/effort it ran on).
+
+## Local model (subagents only, when `local_alias` is set)
+
+The local model (a `model_aliases` entry, e.g. llama-server) saves subscription tokens but is slower and takes one
+task at a time. It is never used for main turns.
+
+1. **Tier**: set `jev_tier` only when you designed the work or will verify it. `L` = clear spec, verifiable by a test
+   command, about 3 files / 300 lines (tests, boilerplate, mechanical refactors, scripts) → local. `F` = design,
+   ambiguous spec, security/auth/crypto, DB migration, destructive ops, concurrency, hard-to-reproduce bugs, 5+ files,
+   user-facing Korean docs → frontier (Jev still picks which one). Omit it (or `A`) to let Jev decide; the local model
+   is one of its options.
+2. Without a tier, every task goes local when all subscription providers are under 20% quota; `F` never does.
+3. The local model is skipped (label `로컬 불가(<reason>)`) while a media job holds `local_media_lock`, another
+   delegated task holds the local lease, or the server is down/busy. Send at most one `L` task per batch; the rest go
+   to frontier.
+4. **Verify and escalate**: a route label starting with `로컬` means the local model ran it. Run its test command
+   yourself (never trust the child's report). On failure, timeout (2 h, `delegation.child_timeout_seconds`),
+   `NEEDS_INPUT:` or no change, re-run that task once with `jev_tier: F` and the local attempt's notes in context.
+5. Plugin code loads once per process: after updating the plugin, restart the gateway (`hermes gateway restart`; also
+   serves `hermes chat`) and start a new desktop session, or the old routing keeps running.
 
 ## Reports
 

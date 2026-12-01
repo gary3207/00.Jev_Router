@@ -469,13 +469,21 @@ def _make_backend():
         def task_parameters(self, config):
             return {"jev_model": {"type": "string", "description": (
                 "Only when the user named a model for this task: its allowed id 'provider/model'. "
-                "Omit it to let Jev choose.")}}
+                "Omit it to let Jev choose.")},
+                "jev_tier": {"type": "string", "enum": ["L", "A", "F"], "description": (
+                    "Set only when YOU designed this work or will verify it. L: clear spec, verifiable by a test "
+                    "command, small (about 3 files / 300 lines) -> local model. F: design, ambiguous spec, security/"
+                    "auth/crypto, DB migration, destructive ops, concurrency, hard-to-reproduce bugs, 5+ files, "
+                    "user-facing Korean docs -> frontier. A or omitted: Jev decides (the local model is one option).")}}
 
         def description(self, config):
             return ("Jev routes every task: it picks the model and reasoning effort from the user's allowed models "
                     "(no model argument needed). Children cannot ask the user, so add this line to each task's "
                     f"context: \"{CHILD_PROTOCOL}\" When a result starts with {router.NEEDS_INPUT}, ask the user "
-                    "with clarify and run the task again with the answer added to its context.")
+                    "with clarify and run the task again with the answer added to its context. When a result's "
+                    f"route label starts with '{LOCAL_LABEL}', run its test command yourself; on failure, timeout, "
+                    f"{router.NEEDS_INPUT} or no change, re-run that task once with jev_tier F and the local "
+                    "attempt's notes in context.")
 
         def route_task(self, task, config):
             default = {k: v for k, v in dict(config).items() if k != "service_tier"}
@@ -493,15 +501,98 @@ def _make_backend():
     return JevBackend()
 
 
+# ── local model (subagents only): model_aliases entry, one slot, lease until subagent_stop ──────────────────
+
+LOCAL_LABEL = "로컬"
+LEASE_TTL, LEASE_START_GRACE = 7200 + 600, 120  # 2h task budget + margin; a lease never claimed by a child expires
+
+
+def _local_route():
+    """Route for the local model from Hermes model_aliases[<local_alias>], or None when not configured."""
+    alias = str(_cfg("local_alias", "") or "")
+    if not alias:
+        return None
+    try:
+        from hermes_cli.config import load_config_readonly
+        a = (load_config_readonly().get("model_aliases") or {}).get(alias)
+    except Exception:
+        return None
+    if not isinstance(a, dict) or not a.get("model") or not a.get("base_url"):
+        return None
+    return {k: a[k] for k in ("provider", "model", "base_url", "api_key") if a.get(k)}
+
+
+def _slots(base_url: str) -> list:
+    # shortcut: llama-server /slots (on by default); other local servers need their own busy check
+    root = base_url.rstrip("/").removesuffix("/v1")
+    with urllib.request.urlopen(root + "/slots", timeout=1.5) as r:
+        return json.load(r)
+
+
+def _lease_path() -> Path:
+    return _home() / "local-lease.json"
+
+
+def _lease_active() -> bool:
+    lease = _read_json(_lease_path())
+    if not lease:
+        return False
+    return time.time() - lease.get("ts", 0) < (LEASE_TTL if lease.get("child") else LEASE_START_GRACE)
+
+
+def _local_busy(route: dict) -> str:
+    """'' when the local model can take a task now, else the reason (Korean)."""
+    lock = str(_cfg("local_media_lock", "") or "")
+    if lock and Path(lock).expanduser().exists():
+        return "미디어 작업 중"
+    if _lease_active():
+        return "다른 위임 처리 중"
+    try:
+        slots = _slots(route["base_url"])
+    except Exception:
+        return "서버 응답 없음"
+    return "다른 요청 처리 중" if slots and all(s.get("is_processing") for s in slots) else ""
+
+
+def _go_local(task: dict, local: dict, row: dict, why: str) -> dict:
+    _write_json(_lease_path(), {"goal": (task.get("goal") or "")[:300], "ts": time.time(), "child": None})
+    _log({**row, "model": router.key(local), "local": why})
+    return {**local, "label": f"{LOCAL_LABEL}({why})"}
+
+
+def on_subagent_start(child_goal=None, child_session_id=None, **_):
+    lease = _read_json(_lease_path())
+    if lease and not lease.get("child") and lease.get("goal") == (child_goal or "")[:300]:
+        _write_json(_lease_path(), {**lease, "child": child_session_id or "?", "ts": time.time()})
+
+
+def on_subagent_stop(child_session_id=None, **_):
+    lease = _read_json(_lease_path())
+    if lease and child_session_id and lease.get("child") == child_session_id:
+        _lease_path().unlink(missing_ok=True)
+
+
 def _route_task(task: dict, cands: dict, default: dict) -> dict:
     effort_cfg = _effort()
     aa = _aa(block=False)
     usage = _usage({c["provider"] for c in cands.values()}, block=False)
+    row = {"ts": round(time.time()), "kind": "task", "task": task.get("index")}
+    tier, local, offer, note = str(task.get("jev_tier") or "").upper(), _local_route(), False, ""
+    if local and tier == "F":
+        note = f" · F 등급({LOCAL_LABEL} 제외)"
+    if local and tier != "F":
+        busy = _local_busy(local)
+        why = router.local_first(tier, router.all_low(usage, {c["provider"] for c in cands.values()}))
+        if why and not busy:
+            return _go_local(task, local, row, why)
+        offer, note = not busy, f" · {LOCAL_LABEL} 불가({busy})" if busy else ""
     kept = router.drop_low_quota(cands, usage)  # low-quota provider is not offered while another one has room
     skipped = {c["provider"] for c in cands.values()} - {c["provider"] for c in kept.values()}
     options = router.options(list(kept.values()), aa, usage, effort_cfg, _extra())
+    if offer:
+        options[router.key(local)] = f"{router.bench_text(aa.get(router.aa_slug(local['model'], 'max')))} | " \
+                                     f"{router.LOCAL_NOTE}"
     route, key = _jev_key()
-    row = {"ts": round(time.time()), "kind": "task", "task": task.get("index")}
     try:
         state = pol.task_state(task.get("goal") or "", task.get("context") or "", bool(_cfg("send_context", True)))
         r = jevmod.ask(state, pol.task_questions(options), key=key, route=route,
@@ -509,14 +600,17 @@ def _route_task(task: dict, cands: dict, default: dict) -> dict:
         p = pol.pick_task(r.answers, list(options))
     except jevmod.JevError as exc:
         _log({**row, "error": exc.reason()})
-        return {**default, "label": f"jev 실패({exc.reason()}) → 기본 경로"}
+        return {**default, "label": f"jev 실패({exc.reason()}) → 기본 경로{note}"}
+    if offer and p["choice"] == router.key(local):
+        return _go_local(task, local, row, f"jev {round(p['confidence'] * 100)}%")
     c = cands[p["choice"]]
     runner = f" · 차순위 {p['runner_up'].split('/', 1)[-1]}" if p["runner_up"] else ""
     _log({**row, "model": p["choice"], "effort": p["effort"], "confidence": round(p["confidence"], 3),
           "runner_up": p["runner_up"], "jev_ms": r.ms, "jev_tokens": r.usage.get("input_tokens")})
     return {"provider": c["provider"], "model": c["model"], "reasoning_effort": p["effort"],
             "label": f"jev {round(p['confidence'] * 100)}%{runner}"
-                     + (f" · 잔량 {router.LOW_QUOTA}% 미만 제외: {', '.join(sorted(skipped))}" if skipped else "")}
+                     + (f" · 잔량 {router.LOW_QUOTA}% 미만 제외: {', '.join(sorted(skipped))}" if skipped else "")
+                     + note}
 
 
 # ── tool: allowed-model list (first-setup picker, status) ─────────────────────
@@ -691,6 +785,8 @@ def register(ctx):
     ctx.register_middleware("llm_request", on_llm_request)
     ctx.register_hook("post_api_request", on_post_api_request)
     ctx.register_hook("transform_llm_output", on_transform_llm_output)
+    ctx.register_hook("subagent_start", on_subagent_start)
+    ctx.register_hook("subagent_stop", on_subagent_stop)
     ctx.register_delegation_provider(_make_backend())
     ctx.register_command("jev", jev_command, description="Jev 모델 라우터 (메인 대화 + 하위 에이전트)",
                          args_hint="[status|setup|doctor|on|off|quiet|context|report]")

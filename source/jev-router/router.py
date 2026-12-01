@@ -98,6 +98,25 @@ def drop_low_quota(cands: dict, usage: dict) -> dict:
     return {k: c for k, c in cands.items() if not low(c)} or cands
 
 
+LOCAL_NOTE = ("로컬 모델: 구독 토큰 0, 느림, 한 번에 1건. 명세가 분명하고 테스트로 확인할 수 있는 코딩"
+              "(테스트 작성, 보일러플레이트, 기계적 리팩터링, 스크립트)에 우선 고려")
+
+
+def all_low(usage: dict, providers) -> bool:
+    """True when every provider's quota is known and under LOW_QUOTA."""
+    left = [remaining(usage.get(p)) for p in providers]
+    return bool(left) and all(r is not None and r < LOW_QUOTA for r in left)
+
+
+def local_first(tier: str, low: bool) -> str:
+    """Why a task goes to the local model without asking Jev ('' = Jev decides). F never goes local."""
+    if tier == "F":
+        return ""
+    if tier == "L":
+        return "L 등급"
+    return "구독 잔량 부족" if low else ""
+
+
 def options(candidates: list, aa: dict, usage: dict, effort: str, extra: dict = None) -> dict:
     """Jev choice options {provider/model: one-line facts}; aa/extra keyed by AA slug, usage by provider."""
     extra = extra or {}
