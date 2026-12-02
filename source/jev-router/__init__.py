@@ -560,6 +560,49 @@ def _go_local(task: dict, local: dict, row: dict, why: str) -> dict:
     return {**local, "label": f"{LOCAL_LABEL}({why})"}
 
 
+# Several local models on the one port (settings.local_models {switch target: {model, note}}, first = default),
+# swapped by settings.local_switch (llm-switch.sh <target>|status). Unset = the single alias model, as before.
+SWITCH_TIMEOUT = 900  # stop + wired release + cold load of the largest model, with margin
+_local_stop_ts = 0.0
+
+
+def _local_models() -> dict:
+    m = _cfg("local_models", {}) or {}
+    return m if isinstance(m, dict) and m and _cfg("local_switch", "") else {}
+
+
+def _switch(target: str, timeout: int = SWITCH_TIMEOUT) -> tuple:
+    """(exit code, last output line) of `local_switch <target>`; status prints the loaded target."""
+    try:
+        p = subprocess.run([str(Path(str(_cfg("local_switch"))).expanduser()), target], capture_output=True,
+                           text=True, timeout=timeout)
+        return p.returncode, (p.stdout.strip().splitlines() or [""])[-1]
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def _local_options(local: dict) -> dict:
+    """{provider/model: (route, switch target or '', loaded)} for each local model (the alias alone when unset)."""
+    models = _local_models()
+    if not models:
+        return {router.key(local): (local, "", True)}
+    loaded = _switch("status", 10)[1]
+    return {f"{local['provider']}/{m['model']}": ({**local, "model": m["model"]}, t, t == loaded)
+            for t, m in models.items() if isinstance(m, dict) and m.get("model")}
+
+
+def _idle_s() -> float:
+    return float(_cfg("local_idle_revert_s", 1800) or 1800)
+
+
+def _revert_idle() -> None:
+    """Back to the default local model once no local task ran for local_idle_revert_s."""
+    if time.time() - _local_stop_ts >= _idle_s() - 1 and not _lease_active():
+        default = next(iter(_local_models()), "")
+        if default:
+            _switch(default)  # no-op when already loaded; refuses while a request runs
+
+
 def on_subagent_start(child_goal=None, child_session_id=None, **_):
     lease = _read_json(_lease_path())
     if lease and not lease.get("child") and lease.get("goal") == (child_goal or "")[:300]:
@@ -567,9 +610,17 @@ def on_subagent_start(child_goal=None, child_session_id=None, **_):
 
 
 def on_subagent_stop(child_session_id=None, **_):
+    global _local_stop_ts
     lease = _read_json(_lease_path())
     if lease and child_session_id and lease.get("child") == child_session_id:
         _lease_path().unlink(missing_ok=True)
+        if _local_models():
+            # shortcut: in-process timer, lost if this process exits first; then the last model stays loaded
+            # until the next local task ends. Upgrade to a scheduled job if that happens often.
+            _local_stop_ts = time.time()
+            t = threading.Timer(_idle_s(), _revert_idle)
+            t.daemon = True
+            t.start()
 
 
 def _route_task(task: dict, cands: dict, default: dict) -> dict:
@@ -577,21 +628,29 @@ def _route_task(task: dict, cands: dict, default: dict) -> dict:
     aa = _aa(block=False)
     usage = _usage({c["provider"] for c in cands.values()}, block=False)
     row = {"ts": round(time.time()), "kind": "task", "task": task.get("index")}
-    tier, local, offer, note = str(task.get("jev_tier") or "").upper(), _local_route(), False, ""
+    tier, local, offer, note = str(task.get("jev_tier") or "").upper(), _local_route(), {}, ""
     if local and tier == "F":
         note = f" · F 등급({LOCAL_LABEL} 제외)"
     if local and tier != "F":
         busy = _local_busy(local)
         why = router.local_first(tier, router.all_low(usage, {c["provider"] for c in cands.values()}))
-        if why and not busy:
-            return _go_local(task, local, row, why)
-        offer, note = not busy, f" · {LOCAL_LABEL} 불가({busy})" if busy else ""
+        if not busy:
+            offer = _local_options(local)
+            if why and offer:  # L / low quota: the model already loaded, never a swap
+                route = next((v[0] for v in offer.values() if v[2]), next(iter(offer.values()))[0])
+                return _go_local(task, route, row, why)
+        note = f" · {LOCAL_LABEL} 불가({busy})" if busy else ""
     kept = router.drop_low_quota(cands, usage)  # low-quota provider is not offered while another one has room
     skipped = {c["provider"] for c in cands.values()} - {c["provider"] for c in kept.values()}
-    options = router.options(list(kept.values()), aa, usage, effort_cfg, _extra())
-    if offer:
-        options[router.key(local)] = f"{router.bench_text(aa.get(router.aa_slug(local['model'], 'max')))} | " \
-                                     f"{router.LOCAL_NOTE}"
+    extra = _extra()
+    options = router.options(list(kept.values()), aa, usage, effort_cfg, extra)
+    models = _local_models()
+    for k, (lr, target, loaded) in offer.items():
+        slug = router.aa_slug(lr["model"], "max")
+        facts = (models.get(target) or {}).get("note", "") if target else ""
+        where = "" if not target else " | 지금 적재됨" if loaded else " | 교체 필요(약 30초 대기)"
+        options[k] = f"{router.bench_text(aa.get(slug), extra.get(slug))} | {router.LOCAL_NOTE}" \
+                     + (f" | {facts}" if facts else "") + where
     route, key = _jev_key()
     try:
         state = pol.task_state(task.get("goal") or "", task.get("context") or "", bool(_cfg("send_context", True)))
@@ -601,8 +660,17 @@ def _route_task(task: dict, cands: dict, default: dict) -> dict:
     except jevmod.JevError as exc:
         _log({**row, "error": exc.reason()})
         return {**default, "label": f"jev 실패({exc.reason()}) → 기본 경로{note}"}
-    if offer and p["choice"] == router.key(local):
-        return _go_local(task, local, row, f"jev {round(p['confidence'] * 100)}%")
+    if p["choice"] in offer:
+        lr, target, loaded = offer[p["choice"]]
+        why = f"jev {round(p['confidence'] * 100)}%"
+        if not loaded:
+            t0 = time.time()
+            rc, msg = _switch(target)
+            if rc != 0:
+                _log({**row, "error": f"local switch {target}: {msg}"[:300]})
+                return {**default, "label": f"{why} · {LOCAL_LABEL} 교체 실패({msg[:80]}) → 기본 경로{note}"}
+            why += f" · 교체 {round(time.time() - t0)}초"
+        return _go_local(task, lr, row, why)
     c = cands[p["choice"]]
     runner = f" · 차순위 {p['runner_up'].split('/', 1)[-1]}" if p["runner_up"] else ""
     _log({**row, "model": p["choice"], "effort": p["effort"], "confidence": round(p["confidence"], 3),

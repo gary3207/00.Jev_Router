@@ -12,7 +12,7 @@ AA_FIELDS = (("artificial_analysis_intelligence_index", "종합"), ("artificial_
              ("artificial_analysis_strategy_and_ops_index", "전략"),
              ("artificial_analysis_finance_and_accounting_index", "금융"), ("artificial_analysis_legal_index", "법률"))
 # Short labels for per-evaluation scores the user collects into aa-extra.json (AA site, personal use, on request).
-EXTRA_LABELS = {"Terminal-Bench 4.0": "TB4(에이전트코딩)", "SciCode": "SciCode(코딩)", "AutomationBench-AA": "자동화",
+EXTRA_LABELS = {"Terminal-Bench 4.0": "TB4(에이전트코딩)", "Terminal-Bench 4.1": "TB4.1(에이전트코딩)", "SciCode": "SciCode(코딩)", "AutomationBench-AA": "자동화",
                 "GDPval-AA v2.1": "GDPval", "AA-Briefcase v1.1": "Briefcase", "Humanity's Last Exam": "HLE",
                 "AA-LCR v1.1": "긴문맥", "AA-Omniscience": "지식신뢰", "GDP.pdf": "문서추론", "CritPt": "물리추론",
                 "FrontierCode-AA 2.0": "FrontierCode(코딩)", "AA-Omniscience v1.1": "지식신뢰", "HLE-Diamond": "HLE",

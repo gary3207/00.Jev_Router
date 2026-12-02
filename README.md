@@ -68,6 +68,27 @@ llm_request middleware
 - **한 번에 1건**: 로컬로 보낸 작업은 임대(`local-lease.json`)를 잡고, `subagent_stop` 훅에서 해제합니다. 하위 에이전트가 시작되지 않으면 120초 뒤, 시작됐다면 2시간 10분 뒤 자동으로 풀립니다. 임대 중이거나, `local_media_lock` 파일이 있거나(미디어 작업), llama-server `/slots`가 응답하지 않거나 사용 중이면 라벨에 `로컬 불가(사유)`를 붙이고 Frontier로 보냅니다.
 - **검증·승격**: 라벨이 `로컬`로 시작하면 부모가 테스트를 직접 실행하고, 실패·시간 초과(`delegation.child_timeout_seconds` 7200)·`NEEDS_INPUT`·변경 없음이면 `jev_tier: F`로 1회 다시 위임합니다. 이 규칙은 delegate_task 설명과 스킬에 들어 있습니다.
 
+### 로컬 모델 여러 개 (0.8.0)
+
+한 포트에 한 번에 한 모델만 올리는 서버(예: llama-server 8080)에서 모델을 바꿔 가며 쓸 때 설정합니다. 둘 다 없으면 0.7.0과 같습니다.
+
+```yaml
+plugins:
+  entries:
+    jev-router:
+      settings:
+        local_switch: /path/to/llm-switch.sh   # <target> 교체, status = 지금 떠 있는 target 출력
+        local_models:                          # 첫 항목이 기본 모델
+          flash: {model: glm-5.3-flash, note: "약 40 tok/s, 빠름"}
+          glm53: {model: glm-5.3, note: "약 22 tok/s, 길고 품질이 중요한 작업용"}
+        local_idle_revert_s: 1800              # 로컬 작업이 끝나고 이 시간 동안 없으면 기본 모델로 복귀
+```
+
+- Jev 선택지에 로컬 모델이 각각 들어갑니다. 각 줄에 AA 점수(`aa-extra.json`의 평가별 점수 포함), `note`, 그리고 `지금 적재됨` 또는 `교체 필요(약 30초 대기)`가 붙습니다.
+- Jev가 지금 떠 있지 않은 모델을 고르면 `local_switch <target>`을 동기로 실행한 뒤 위임합니다. 그동안 부모의 `delegate_task` 호출이 기다립니다. 라벨은 `로컬(jev N% · 교체 N초)`입니다. 교체가 실패하면 `jev N% · 로컬 교체 실패(사유) → 기본 경로`로 보냅니다.
+- `L` 등급과 잔량 부족 경로는 교체하지 않고 지금 떠 있는 모델을 씁니다.
+- 기본 모델 복귀는 로컬 작업이 끝난 프로세스 안의 타이머가 합니다. 그 프로세스가 먼저 끝나면 복귀하지 않고, 다음 로컬 작업이 끝날 때 다시 예약됩니다.
+
 ## 구성
 
 ```
@@ -179,6 +200,7 @@ provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만�
 ## 변경 이력
 | 버전 | 내용 |
 |---|---|
+| 0.8.0 | 로컬 모델 여러 개(`local_models`, `local_switch`, `local_idle_revert_s`): 모델별 Jev 선택지(AA·평가별 점수·적재 상태), 안 떠 있는 모델 선택 시 교체 후 위임, 교체 실패 시 기본 경로, 유휴 시 기본 모델 복귀. 평가별 점수 라벨에 Terminal-Bench 4.1 추가 |
 | 0.7.0 | 하위 에이전트에 로컬 모델 추가(`local_alias`, `local_media_lock`): `jev_tier` L/A/F, 전체 잔량 20% 미만 시 로컬 우선(F 제외), 1건 임대(subagent_start/stop 훅), 슬롯·미디어 상태 확인, 검증·승격 안내 |
 | 0.6.2 | 하향 전환에 전환 비용 게이트 추가(cache 재작성 비용을 5턴 안에 회수할 때만 전환). 세션 cache 크기는 직전 호출의 입력 토큰으로 추정 |
 | 0.6.1 | 리포트: 전환 턴에서 잃은 cache 비용을 따로 표시, cache 쓰기 가격(125%) 반영, 턴 기록에 전환 전 모델(`from`)과 cache 쓰기 토큰 추가. 전환 기록이 없는 이전 기록은 직전 턴 모델과 비교 |

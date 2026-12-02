@@ -2,6 +2,7 @@ import importlib.util
 import json
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -344,10 +345,78 @@ class LocalTest(Base):
         self.slots = [{"is_processing": False}]
         plugin._slots = lambda base: self.slots
         self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+        self._switch = plugin._switch
 
     def tearDown(self):
         super().tearDown()
         CONFIG.pop("model_aliases", None)
+        plugin._switch = self._switch
+
+    def two_models(self, loaded="flash", rc=0, idle=1800.0):
+        """settings.local_models with a fake llm-switch.sh: records calls, 'status' prints the loaded target."""
+        plugin._ctx = Ctx(local_alias="local-glm", local_media_lock=str(self.lock), local_switch="/x/llm-switch.sh",
+                          local_idle_revert_s=idle, local_models={"flash": {"model": "glm-5.3-flash", "note": "빠름"},
+                                                                  "glm53": {"model": "glm-5.3", "note": "고품질"}})
+        self.loaded, self.switched = loaded, []
+
+        def fake(target, timeout=0):
+            self.switched.append(target)
+            if target == "status":
+                return 0, self.loaded
+            if rc == 0:
+                self.loaded = target
+            return rc, "OK" if rc == 0 else "refused: media guard"
+        plugin._switch = fake
+
+    def test_jev_picks_unloaded_local_model_switches_then_runs_it(self):
+        self.two_models("flash")
+        self.reply = answers({"custom/glm-5.3": 0.8, "custom/glm-5.3-flash": 0.2})
+        r = self.route()
+        crit = self.asked[0][1]["model"]["criteria"]
+        self.assertIn("교체 필요", crit["custom/glm-5.3"])
+        self.assertIn("지금 적재됨", crit["custom/glm-5.3-flash"])
+        self.assertIn("빠름", crit["custom/glm-5.3-flash"])
+        self.assertEqual((r["provider"], r["model"]), ("custom", "glm-5.3"))
+        self.assertEqual(self.switched, ["status", "glm53"])
+        self.assertTrue(r["label"].startswith("로컬(jev 80% · 교체"))
+        self.assertTrue(plugin._lease_active())
+
+    def test_loaded_local_model_needs_no_switch(self):
+        self.two_models("glm53")
+        self.reply = answers({"custom/glm-5.3": 0.9})
+        self.assertEqual(self.route()["model"], "glm-5.3")
+        self.assertEqual(self.switched, ["status"])
+
+    def test_switch_failure_falls_back_to_default_route(self):
+        self.two_models("flash", rc=75)
+        self.reply = answers({"custom/glm-5.3": 0.8})
+        r = plugin._make_backend().route_task({"goal": "x"}, {"model": "default-model"})
+        self.assertEqual(r["model"], "default-model")
+        self.assertIn("교체 실패(refused: media guard) → 기본 경로", r["label"])
+        self.assertFalse(r["label"].startswith("로컬"))  # the parent must not treat it as a local run
+        self.assertFalse(plugin._lease_active())
+
+    def test_tier_l_uses_loaded_model_and_idle_revert_goes_back_to_default(self):
+        self.two_models("glm53", idle=0.05)
+        r = self.route("L")
+        self.assertEqual((r["model"], self.switched, self.asked), ("glm-5.3", ["status"], []))
+        plugin.on_subagent_start(child_goal="write tests", child_session_id="c1")
+        plugin.on_subagent_stop(child_session_id="c1")
+        time.sleep(0.3)
+        self.assertEqual(self.switched[-1], "flash")
+
+    def test_idle_revert_waits_for_idle_time_and_lease(self):
+        self.two_models("glm53")
+        plugin._local_stop_ts = time.time()
+        plugin._revert_idle()
+        self.assertEqual(self.switched, [])  # a later task ended less than local_idle_revert_s ago
+        plugin._local_stop_ts = time.time() - 4000
+        plugin._write_json(plugin._lease_path(), {"goal": "y", "ts": time.time(), "child": "c2"})
+        plugin._revert_idle()
+        self.assertEqual(self.switched, [])  # a local task is running
+        plugin._lease_path().unlink()
+        plugin._revert_idle()
+        self.assertEqual(self.switched, ["flash"])
 
     def route(self, tier=None, goal="write tests"):
         task = {"goal": goal, **({"jev_tier": tier} if tier else {})}

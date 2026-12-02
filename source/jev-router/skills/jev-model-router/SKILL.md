@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.7.0
+version: 0.8.0
 author: gary3207
 license: MIT
 ---
@@ -93,7 +93,12 @@ task at a time. It is never used for main turns.
 3. The local model is skipped (label `로컬 불가(<reason>)`) while a media job holds `local_media_lock`, another
    delegated task holds the local lease, or the server is down/busy. Send at most one `L` task per batch; the rest go
    to frontier.
-4. **Verify and escalate**: a route label starting with `로컬` means the local model ran it. Run its test command
+   With several local models (`local_models` + `local_switch`), each is a separate Jev option. For a long task
+   where quality matters, write the goal and context so the difficulty is visible, and omit the tier: Jev then
+   picks the stronger local model, and the router swaps it in first. The swap takes about 30 s, and
+   `delegate_task` waits for it. `L` tasks always use the model that is already loaded.
+4. **Verify and escalate**: a route label starting with `로컬` means the local model ran it (`로컬(jev N% · 교체 N초)` = after a
+   swap; `... 로컬 교체 실패(...) → 기본 경로` did NOT run locally). Run its test command
    yourself (never trust the child's report). On failure, timeout (2 h, `delegation.child_timeout_seconds`),
    `NEEDS_INPUT:` or no change, re-run that task once with `jev_tier: F` and the local attempt's notes in context.
 5. Plugin code loads once per process: after updating the plugin, restart the gateway (`hermes gateway restart`; also
