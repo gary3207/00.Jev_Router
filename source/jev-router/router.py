@@ -153,7 +153,7 @@ def price(model: str, aa: dict, effort: str):
 
 
 # Manual model tags: "#name" in a user message (main turn), "#sub:name" in a delegated task. A tag is only honoured
-# when the name is known (allowed model short name or local_models key), so ordinary #hashtags are ignored.
+# when the name is known (allowed model short name or local alias tag), so ordinary #hashtags are ignored.
 TAG_RE = re.compile(r"(?<![\w/&])#(sub:)?([A-Za-z0-9][\w.\-]*)")
 
 

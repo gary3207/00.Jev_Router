@@ -1,5 +1,5 @@
 name: jev-router
-version: 0.9.0
+version: 0.10.0
 description: Jev picks the model and effort for every main-session turn (any allowed provider) and every subagent task (any allowed provider) from user-allowed models, using Artificial Analysis benchmarks and live subscription quota. Fails open.
 author: gary3207
 license: MIT
@@ -44,7 +44,7 @@ config_schema:
   local_alias:
     type: str
     default: ""
-    description: "model_aliases entry of a local OpenAI-compatible server (llama-server) offered to subagents; empty = off"
+    description: "One model_aliases entry of a llama-server offered to subagents; empty = off. Tag strips the local- prefix."
   local_media_lock:
     type: str
     default: ""

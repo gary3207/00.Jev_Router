@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -6,11 +7,12 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path(tempfile.mkdtemp())
 ENV = {"TYPESAFE_API_KEY": "apikey_secret"}
-CONFIG = {"agent": {"reasoning_effort": "medium"}}
+CONFIG: dict = {"agent": {"reasoning_effort": "medium"}}
 
 
 class _Provider:  # minimal stand-in for agent.delegation_provider.DelegationProvider
@@ -336,91 +338,109 @@ class LocalTest(Base):
 
     def setUp(self):
         super().setUp()
-        CONFIG["model_aliases"] = {"local-glm": {"model": "glm-5.3-flash", "provider": "custom",
-                                                 "base_url": "http://127.0.0.1:8080/v1", "api_key": "x"}}
+        CONFIG["model_aliases"] = {"local-flash": {"model": "glm-5.3-flash", "provider": "custom",
+                                                   "base_url": "http://127.0.0.1:8080/v1", "api_key": "x"}}
         sys.modules["hermes_cli.config"].load_config_readonly = lambda: CONFIG  # other test files swap the stub
         self.lock = HOME / "media-busy"
         self.lock.unlink(missing_ok=True)
-        plugin._ctx = Ctx(local_alias="local-glm", local_media_lock=str(self.lock))
-        self.slots = [{"is_processing": False}]
-        plugin._slots = lambda base: self.slots
+        plugin._ctx = Ctx(local_alias="local-flash", local_media_lock=str(self.lock))
+        self.slots = [{"is_processing": False, "n_ctx": 65536}]
+        http = patch.object(plugin.urllib.request, "urlopen", side_effect=self.llama)
+        self.open_url = http.start()
+        self.addCleanup(http.stop)
         self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
-        self._switch = plugin._switch
+
+    def llama(self, req, *, timeout):
+        if isinstance(req, str):
+            self.assertEqual(req, "http://127.0.0.1:8080/slots")
+            return io.BytesIO(json.dumps(self.slots).encode())
+        self.assertEqual(req.full_url, "http://127.0.0.1:8080/tokenize")
+        words = json.loads(req.data)["content"].split()
+        return io.BytesIO(json.dumps({"tokens": [0] * len(words)}).encode())
 
     def tearDown(self):
         super().tearDown()
         CONFIG.pop("model_aliases", None)
-        plugin._switch = self._switch
 
-    def two_models(self, loaded="flash", rc=0, idle=1800.0):
-        """settings.local_models with a fake llm-switch.sh: records calls, 'status' prints the loaded target."""
-        plugin._ctx = Ctx(local_alias="local-glm", local_media_lock=str(self.lock), local_switch="/x/llm-switch.sh",
-                          local_idle_revert_s=idle, local_models={"flash": {"model": "glm-5.3-flash", "note": "빠름"},
-                                                                  "glm53": {"model": "glm-5.3", "note": "고품질"}})
-        self.loaded, self.switched = loaded, []
+    def route(self, tier=None, goal="write tests", context=None, default=None):
+        task = {"goal": goal, "context": context, **({"jev_tier": tier} if tier else {})}
+        return plugin._make_backend().route_task(task, default or {"model": ""})
 
-        def fake(target, timeout=0):
-            self.switched.append(target)
-            if target == "status":
-                return 0, self.loaded
-            if rc == 0:
-                self.loaded = target
-            return rc, "OK" if rc == 0 else "refused: media guard"
-        plugin._switch = fake
-
-    def test_jev_picks_unloaded_local_model_switches_then_runs_it(self):
-        self.two_models("flash")
-        self.reply = answers({"custom/glm-5.3": 0.8, "custom/glm-5.3-flash": 0.2})
-        r = self.route()
-        crit = self.asked[0][1]["model"]["criteria"]
-        self.assertIn("교체 필요", crit["custom/glm-5.3"])
-        self.assertIn("지금 적재됨", crit["custom/glm-5.3-flash"])
-        self.assertIn("빠름", crit["custom/glm-5.3-flash"])
-        self.assertEqual((r["provider"], r["model"]), ("custom", "glm-5.3"))
-        self.assertEqual(self.switched, ["status", "glm53"])
-        self.assertTrue(r["label"].startswith("로컬(jev 80% · 교체"))
-        self.assertTrue(plugin._lease_active())
-
-    def test_loaded_local_model_needs_no_switch(self):
-        self.two_models("glm53")
-        self.reply = answers({"custom/glm-5.3": 0.9})
-        self.assertEqual(self.route()["model"], "glm-5.3")
-        self.assertEqual(self.switched, ["status"])
-
-    def test_switch_failure_falls_back_to_default_route(self):
-        self.two_models("flash", rc=75)
-        self.reply = answers({"custom/glm-5.3": 0.8})
-        r = plugin._make_backend().route_task({"goal": "x"}, {"model": "default-model"})
-        self.assertEqual(r["model"], "default-model")
-        self.assertIn("교체 실패(refused: media guard) → 기본 경로", r["label"])
-        self.assertFalse(r["label"].startswith("로컬"))  # the parent must not treat it as a local run
+    def test_long_goal_and_context_skip_local_even_on_tier_l(self):
+        self.slots[0]["n_ctx"] = 8196
+        self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
+        r = self.route("L", context="a b c")
+        self.assertEqual(r["provider"], "openai-codex")
+        self.assertIn("문맥 한도 초과: 5 > 4 토큰", r["label"])
+        self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
         self.assertFalse(plugin._lease_active())
 
-    def test_tier_l_uses_loaded_model_and_idle_revert_goes_back_to_default(self):
-        self.two_models("glm53", idle=0.05)
+    def test_excluded_flash_is_removed_from_runtime_fallback_chain(self):
+        self.slots[0]["n_ctx"] = 8196
+        self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
+        cloud = {"provider": "anthropic", "model": "claude-haiku-5-5"}
+        cfg = {"fallback_providers": [
+            {"provider": "custom", "model": "glm-5.3-flash"},
+            {"provider": "custom", "model": "other", "base_url": "http://127.0.0.1:8080/"},
+            cloud,
+        ]}
+        route = self.route("L", context="a b c", default=cfg)
+        self.assertEqual(route["fallback_providers"], [cloud])
+        self.assertEqual(len(cfg["fallback_providers"]), 3)
+
+    def test_media_lock_appearing_during_tokenization_blocks_manual_route(self):
+        def late_media(req, *, timeout):
+            if not isinstance(req, str):
+                self.lock.touch()
+            return self.llama(req, timeout=timeout)
+        self.open_url.side_effect = late_media
+        with self.assertRaisesRegex(RouteError, "미디어 작업 중"):
+            self.route(goal="#sub:flash check")
+        self.assertFalse(plugin._lease_active())
+
+    def test_lease_claimed_during_jev_cannot_be_overwritten(self):
+        def pick_after_claim(*args, **kwargs):
+            plugin._write_json(plugin._lease_path(), {"goal": "first", "ts": time.time(), "child": "c1"})
+            return jev.JevResult(answers=answers({self.LOCAL: 0.9, "openai-codex/gpt-6-sol": 0.1}), usage={}, ms=0)
+        with patch.object(jev, "ask", side_effect=pick_after_claim):
+            route = self.route()
+        self.assertEqual(route["provider"], "openai-codex")
+        self.assertIn("다른 위임 처리 중", route["label"])
+        self.assertEqual(plugin._read_json(plugin._lease_path())["child"], "c1")
+
+    def test_long_task_does_not_fall_back_to_local_when_jev_fails(self):
+        self.slots[0]["n_ctx"] = 8196
+        self.reply = jev.JevError("missing_key")
+        r = self.route("L", context="a b c", default={"provider": "custom", "model": self.LOCAL.split("/")[1]})
+        self.assertEqual(r["provider"], "anthropic")
+        self.assertIn("문맥 한도 초과", r["label"])
+        self.assertFalse(plugin._lease_active())
+
+    def test_local_tag_at_context_budget_runs_without_jev(self):
+        self.slots[0]["n_ctx"] = 8196
+        r = self.route(context="#sub:flash a")
+        self.assertEqual(r["model"], self.LOCAL.split("/")[1])
+        self.assertEqual(r["label"], "로컬(수동 #sub:flash)")
+        self.assertEqual(self.asked, [])
+
+    def test_local_tag_over_context_budget_is_refused_without_jev(self):
+        self.slots[0]["n_ctx"] = 8196
+        with self.assertRaisesRegex(RouteError, "문맥 한도 초과"):
+            self.route(context="#sub:flash a b")
+        self.assertEqual(self.asked, [])
+        self.assertFalse(plugin._lease_active())
+
+    def test_tokenizer_failure_excludes_local(self):
+        self.open_url.side_effect = [io.BytesIO(json.dumps(self.slots).encode()), OSError("timeout")]
+        self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
         r = self.route("L")
-        self.assertEqual((r["model"], self.switched, self.asked), ("glm-5.3", ["status"], []))
-        plugin.on_subagent_start(child_goal="write tests", child_session_id="c1")
-        plugin.on_subagent_stop(child_session_id="c1")
-        time.sleep(0.3)
-        self.assertEqual(self.switched[-1], "flash")
+        self.assertEqual(r["provider"], "openai-codex")
+        self.assertIn("토큰 수 확인 실패", r["label"])
 
-    def test_idle_revert_waits_for_idle_time_and_lease(self):
-        self.two_models("glm53")
-        plugin._local_stop_ts = time.time()
-        plugin._revert_idle()
-        self.assertEqual(self.switched, [])  # a later task ended less than local_idle_revert_s ago
-        plugin._local_stop_ts = time.time() - 4000
-        plugin._write_json(plugin._lease_path(), {"goal": "y", "ts": time.time(), "child": "c2"})
-        plugin._revert_idle()
-        self.assertEqual(self.switched, [])  # a local task is running
-        plugin._lease_path().unlink()
-        plugin._revert_idle()
-        self.assertEqual(self.switched, ["flash"])
-
-    def route(self, tier=None, goal="write tests"):
-        task = {"goal": goal, **({"jev_tier": tier} if tier else {})}
-        return plugin._make_backend().route_task(task, {"model": ""})
+    def test_retired_local_tag_is_unknown(self):
+        with self.assertRaisesRegex(RouteError, "허용 목록"):
+            self.route(goal="write tests #sub:glm53")
+        self.assertEqual(self.asked, [])
 
     def test_tier_l_goes_local_and_holds_one_slot_until_stop(self):
         r = self.route("L")
@@ -461,8 +481,8 @@ class LocalTest(Base):
 
     def test_busy_or_down_or_media_falls_back_to_frontier(self):
         self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
-        for setup, reason in ((lambda: self.slots.__setitem__(0, {"is_processing": True}), "다른 요청 처리 중"),
-                              (lambda: setattr(plugin, "_slots", lambda b: 1 / 0), "서버 응답 없음"),
+        for setup, reason in ((lambda: self.slots[0].update(is_processing=True), "다른 요청 처리 중"),
+                              (lambda: setattr(self.open_url, "side_effect", OSError("down")), "서버 응답 없음"),
                               (lambda: self.lock.write_text("x"), "미디어 작업 중")):
             setup()
             r = self.route("L")
@@ -475,23 +495,11 @@ class LocalTest(Base):
         self.assertEqual(self.route("L")["provider"], "openai-codex")
         self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
 
-    def route_goal(self, goal):
-        return plugin._make_backend().route_task({"goal": goal}, {"model": ""})
-
-    def test_sub_local_tag_switches_when_not_loaded(self):
-        self.two_models("flash")
-        r = self.route_goal("write tests #sub:glm53")
-        self.assertEqual((r["model"], self.switched), ("glm-5.3", ["status", "glm53"]))
-        self.assertTrue(r["label"].startswith("로컬(수동 #sub:glm53 · 교체"))
-        self.assertEqual(self.asked, [])  # Jev is not asked
-
     def test_sub_local_tag_refused_when_busy_never_moved(self):
-        self.two_models("flash")
-        self.slots[0] = {"is_processing": True}
-        with self.assertRaises(Exception) as cm:
-            self.route_goal("#sub:glm53 do it")
-        self.assertIn("다른 요청 처리 중", str(cm.exception))
-        self.assertEqual(self.switched, [])
+        self.slots[0]["is_processing"] = True
+        with self.assertRaisesRegex(RouteError, "다른 요청 처리 중"):
+            self.route(goal="#sub:flash do it")
+        self.assertEqual(self.asked, [])
 
     quota = BackendTest.quota
 
@@ -533,8 +541,12 @@ class TagTest(Base):
         self.assertIn("수동 #gpt-6-sol", data["decision"].line())
 
     def test_main_local_tag_is_refused_with_reason(self):
+        plugin._ctx = Ctx(local_alias="local-flash")
+        self.assertIsNone(plugin._manual_main("#glm53 확인"))
         agent = types.SimpleNamespace(provider="anthropic", model="claude-haiku-5-5")
-        data = {"state": {}, "manual": "local:glm53"}
+        manual = plugin._manual_main("#flash 확인")
+        self.assertEqual(manual, "local:flash")
+        data = {"state": {}, "manual": manual}
         plugin._decide_turn(data, "tag-s2", agent, "anthropic", "claude-haiku-5-5")
         self.assertNotIn("decision", data)
         self.assertIn("지원하지 않습니다", data["error"])

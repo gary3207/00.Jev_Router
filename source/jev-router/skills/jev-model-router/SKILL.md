@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.9.0
+version: 0.10.0
 author: gary3207
 license: MIT
 ---
@@ -93,24 +93,25 @@ task at a time. It is never used for main turns.
 3. The local model is skipped (label `로컬 불가(<reason>)`) while a media job holds `local_media_lock`, another
    delegated task holds the local lease, or the server is down/busy. Send at most one `L` task per batch; the rest go
    to frontier.
-   With several local models (`local_models` + `local_switch`), each is a separate Jev option. For a long task
-   where quality matters, write the goal and context so the difficulty is visible, and omit the tier: Jev then
-   picks the stronger local model, and the router swaps it in first. The swap takes about 30 s, and
-   `delegate_task` waits for it. `L` tasks always use the model that is already loaded.
-4. **Verify and escalate**: a route label starting with `로컬` means the local model ran it (`로컬(jev N% · 교체 N초)` = after a
-   swap; `... 로컬 교체 실패(...) → 기본 경로` did NOT run locally). Run its test command
-   yourself (never trust the child's report). On failure, timeout (2 h, `delegation.child_timeout_seconds`),
+   Jev Router uses one `local_alias` and never switches or starts the server. It tokenizes the full task goal and
+   context at the configured llama-server and reserves 8,192 tokens from the slot's context (57,344 task tokens on
+   a 65,536-token Flash slot). An oversized or unmeasurable task is excluded even with `L` or low quota. Files
+   read later, tool results and accumulated history are not part of this check.
+4. **Verify and escalate**: a route label starting with `로컬` means the task was assigned locally. Run its test
+   command yourself. On failure, timeout (2 h, `delegation.child_timeout_seconds`),
    `NEEDS_INPUT:` or no change, re-run that task once with `jev_tier: F` and the local attempt's notes in context.
-5. Plugin code loads once per process: after updating the plugin, restart the gateway (`hermes gateway restart`; also
-   serves `hermes chat`) and start a new desktop session, or the old routing keeps running.
+5. After updating the plugin, restart the process that serves the conversation: the gateway for gateway-backed
+   sessions, or the local desktop runtime (quit and reopen the app). A new chat in an old process won't reload it.
 
-## Manual model tags (0.9.0)
+## Manual model tags
 
 The user can name a model in the message; Jev is then not asked for that turn or task.
 - Main turn: `#<name>` in the user message, e.g. `#gpt-6-sol 설계 검토`. Allowed cloud models only; a local name is refused.
-- Subagent: `#sub:<name>` in the task goal or context, e.g. `#sub:glm53 테스트 작성`. Local names (`local_models` keys) and allowed cloud short names work.
-- Unknown names on the main turn are ignored (ordinary hashtags). An unknown `#sub:` name refuses the task. A local
-  choice that is busy is refused with the reason, never silently moved to Frontier. Full guide: README 「수동 모델 선택 태그」.
+- Subagent: `#sub:<name>` in the task goal or context, e.g. `#sub:flash 테스트 작성`. Use the `local_alias` without
+  its `local-` prefix (`local-flash` → `flash`) or an allowed cloud short name.
+- Unknown names on the main turn are ignored (ordinary hashtags). An unknown `#sub:` name refuses the task.
+  When an explicit local choice is unavailable or over its input budget, refuse with the reason, never silently
+  move it to Frontier. Full guide: README 「수동 모델 선택 태그」.
 
 ## Reports
 

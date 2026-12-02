@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import urllib.request
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -241,16 +242,15 @@ def on_pre_llm_call(**kw):
 
 
 def _manual_main(text: str):
-    """Model named by a '#name' tag in the user message (allowed cloud model), 'local:<name>' for a local_models
-    name (refused on the main turn), or None. Only known names count, so ordinary #hashtags are ignored."""
+    """Resolve a known '#name' tag, or mark the local tag as unsupported on the main turn."""
     cloud = router.tag_index([router.key(c) for c in router.load(_config_path())])
-    local = _local_models()
+    local = _local_alias().removeprefix("local-")
     for scope, name in router.find_tags(text):
         if scope == "main":
+            if name == local:
+                return f"local:{name}"
             if name in cloud:
                 return cloud[name]
-            if name in local:
-                return f"local:{name}"
     return None
 
 
@@ -497,7 +497,7 @@ def _make_backend():
 
         def task_parameters(self, config):
             return {"jev_model": {"type": "string", "description": (
-                "Only when the user named a model for this task: its allowed id 'provider/model'. "
+                "Only when the user named a cloud model for this task: its allowed id 'provider/model'. "
                 "Omit it to let Jev choose.")},
                 "jev_tier": {"type": "string", "enum": ["L", "A", "F"], "description": (
                     "Set only when YOU designed this work or will verify it. L: clear spec, verifiable by a test "
@@ -517,16 +517,27 @@ def _make_backend():
         def route_task(self, task, config):
             default = {k: v for k, v in dict(config).items() if k != "service_tier"}
             cands = {router.key(c): c for c in router.load(_config_path())}
+            local = _local_route()
+            if local:
+                cands.pop(router.key(local), None)  # the local route must pass its guards, not enter as a cloud pick
             if task.get("jev_model"):
                 pick = cands.get(task["jev_model"])
                 if not pick:  # trust boundary: only models the user allowed
                     raise DelegationRouteError(f"jev_model '{task['jev_model']}' is not an allowed model. "
                                                f"Allowed: {', '.join(sorted(cands))}")
-                return {"provider": pick["provider"], "model": pick["model"], "label": "jev: 사용자 지정"}
-            if not cands:
-                return {**default, "label": "jev: 허용 목록 없음 → 기본 경로"}
-            manual = _route_manual(task, cands)
-            return manual if manual else _route_task(task, cands, default)
+                result = {"provider": pick["provider"], "model": pick["model"], "label": "jev: 사용자 지정"}
+            else:
+                result = _route_manual(task, cands, local) or _route_task(task, cands, default, local)
+            if local:
+                # An inherited fallback must not send a task to Flash without checking its budget and lease.
+                fallbacks = config.get("fallback_providers")
+                root, names = _llama_root(local["base_url"]), (local["model"], _local_alias())
+                result["fallback_providers"] = [
+                    b for b in (fallbacks if isinstance(fallbacks, list) else [])
+                    if isinstance(b, dict) and b.get("model") not in names
+                    and _llama_root(b.get("base_url")) != root
+                ]
+            return result
 
     return JevBackend()
 
@@ -535,11 +546,17 @@ def _make_backend():
 
 LOCAL_LABEL = "로컬"
 LEASE_TTL, LEASE_START_GRACE = 7200 + 600, 120  # 2h task budget + margin; a lease never claimed by a child expires
+LOCAL_CONTEXT_RESERVE = 8192  # room for system prompt, tools and generation
+_lease_lock = threading.Lock()
 
 
-def _local_route():
+def _local_alias() -> str:
+    return str(_cfg("local_alias", "") or "")
+
+
+def _local_route() -> dict | None:
     """Route for the local model from Hermes model_aliases[<local_alias>], or None when not configured."""
-    alias = str(_cfg("local_alias", "") or "")
+    alias = _local_alias()
     if not alias:
         return None
     try:
@@ -549,13 +566,17 @@ def _local_route():
         return None
     if not isinstance(a, dict) or not a.get("model") or not a.get("base_url"):
         return None
-    return {k: a[k] for k in ("provider", "model", "base_url", "api_key") if a.get(k)}
+    return {**{k: a[k] for k in ("model", "base_url", "api_key") if a.get(k)},
+            "provider": a.get("provider") or "custom"}
+
+
+def _llama_root(base_url: str | None) -> str:
+    return base_url.rstrip("/").removesuffix("/v1") if isinstance(base_url, str) else ""
 
 
 def _slots(base_url: str) -> list:
     # shortcut: llama-server /slots (on by default); other local servers need their own busy check
-    root = base_url.rstrip("/").removesuffix("/v1")
-    with urllib.request.urlopen(root + "/slots", timeout=1.5) as r:
+    with urllib.request.urlopen(_llama_root(base_url) + "/slots", timeout=1.5) as r:
         return json.load(r)
 
 
@@ -570,151 +591,126 @@ def _lease_active() -> bool:
     return time.time() - lease.get("ts", 0) < (LEASE_TTL if lease.get("child") else LEASE_START_GRACE)
 
 
-def _local_busy(route: dict) -> str:
-    """'' when the local model can take a task now, else the reason (Korean)."""
+def _local_lock_reason() -> str:
     lock = str(_cfg("local_media_lock", "") or "")
     if lock and Path(lock).expanduser().exists():
         return "미디어 작업 중"
-    if _lease_active():
-        return "다른 위임 처리 중"
+    return "다른 위임 처리 중" if _lease_active() else ""
+
+
+def _local_unavailable(route: dict, task: Mapping) -> str:
+    if reason := _local_lock_reason():
+        return reason
     try:
         slots = _slots(route["base_url"])
+        idle = [s for s in slots if not s.get("is_processing")]
+        if slots and not idle:
+            return "다른 요청 처리 중"
+        limit = max((int(s.get("n_ctx") or 0) for s in idle), default=0)
     except Exception:
         return "서버 응답 없음"
-    return "다른 요청 처리 중" if slots and all(s.get("is_processing") for s in slots) else ""
+    budget = limit - LOCAL_CONTEXT_RESERVE
+    if budget < 1:
+        return "사용 가능한 문맥 예산 없음"
 
-
-def _go_local(task: dict, local: dict, row: dict, why: str) -> dict:
-    _write_json(_lease_path(), {"goal": (task.get("goal") or "")[:300], "ts": time.time(), "child": None})
-    _log({**row, "model": router.key(local), "local": why})
-    return {**local, "label": f"{LOCAL_LABEL}({why})"}
-
-
-# Several local models on the one port (settings.local_models {switch target: {model, note}}, first = default),
-# swapped by settings.local_switch (llm-switch.sh <target>|status). Unset = the single alias model, as before.
-SWITCH_TIMEOUT = 900  # stop + wired release + cold load of the largest model, with margin
-_local_stop_ts = 0.0
-
-
-def _local_models() -> dict:
-    m = _cfg("local_models", {}) or {}
-    return m if isinstance(m, dict) and m and _cfg("local_switch", "") else {}
-
-
-def _switch(target: str, timeout: int = SWITCH_TIMEOUT) -> tuple:
-    """(exit code, last output line) of `local_switch <target>`; status prints the loaded target."""
+    # shortcut: count only the task text; actual system/tool/history tokens are known after dispatch.
+    text = f"{task.get('goal') or ''}\n{task.get('context') or ''}"
+    req = urllib.request.Request(_llama_root(route["base_url"]) + "/tokenize",
+                                 data=json.dumps({"content": text, "add_special": True}, ensure_ascii=False).encode(),
+                                 headers={"Content-Type": "application/json"})
     try:
-        p = subprocess.run([str(Path(str(_cfg("local_switch"))).expanduser()), target], capture_output=True,
-                           text=True, timeout=timeout)
-        return p.returncode, (p.stdout.strip().splitlines() or [""])[-1]
-    except Exception as exc:
-        return 1, str(exc)
+        with urllib.request.urlopen(req, timeout=1.5) as r:
+            tokens = json.load(r)["tokens"]
+        if not isinstance(tokens, list):
+            return "토큰 수 확인 실패"
+    except Exception:
+        return "토큰 수 확인 실패"
+    return f"문맥 한도 초과: {len(tokens)} > {budget} 토큰" if len(tokens) > budget else ""
 
 
-def _local_options(local: dict) -> dict:
-    """{provider/model: (route, switch target or '', loaded)} for each local model (the alias alone when unset)."""
-    models = _local_models()
-    if not models:
-        return {router.key(local): (local, "", True)}
-    loaded = _switch("status", 10)[1]
-    return {f"{local['provider']}/{m['model']}": ({**local, "model": m["model"]}, t, t == loaded)
-            for t, m in models.items() if isinstance(m, dict) and m.get("model")}
-
-
-def _idle_s() -> float:
-    return float(_cfg("local_idle_revert_s", 1800) or 1800)
-
-
-def _revert_idle() -> None:
-    """Back to the default local model once no local task ran for local_idle_revert_s."""
-    if time.time() - _local_stop_ts >= _idle_s() - 1 and not _lease_active():
-        default = next(iter(_local_models()), "")
-        if default:
-            _switch(default)  # no-op when already loaded; refuses while a request runs
+def _go_local(task: Mapping, local: dict, row: dict, why: str) -> tuple[dict | None, str]:
+    # Recheck after tokenization and Jev: another task can claim the slot while either request runs.
+    with _lease_lock:
+        if reason := _local_lock_reason():
+            return None, reason
+        _write_json(_lease_path(), {"goal": (task.get("goal") or "")[:300], "ts": time.time(), "child": None})
+    _log({**row, "model": router.key(local), "local": why})
+    return {**local, "label": f"{LOCAL_LABEL}({why})"}, ""
 
 
 def on_subagent_start(child_goal=None, child_session_id=None, **_):
-    lease = _read_json(_lease_path())
-    if lease and not lease.get("child") and lease.get("goal") == (child_goal or "")[:300]:
-        _write_json(_lease_path(), {**lease, "child": child_session_id or "?", "ts": time.time()})
+    with _lease_lock:
+        lease = _read_json(_lease_path())
+        if lease and not lease.get("child") and lease.get("goal") == (child_goal or "")[:300]:
+            _write_json(_lease_path(), {**lease, "child": child_session_id or "?", "ts": time.time()})
 
 
 def on_subagent_stop(child_session_id=None, **_):
-    global _local_stop_ts
-    lease = _read_json(_lease_path())
-    if lease and child_session_id and lease.get("child") == child_session_id:
-        _lease_path().unlink(missing_ok=True)
-        if _local_models():
-            # shortcut: in-process timer, lost if this process exits first; then the last model stays loaded
-            # until the next local task ends. Upgrade to a scheduled job if that happens often.
-            _local_stop_ts = time.time()
-            t = threading.Timer(_idle_s(), _revert_idle)
-            t.daemon = True
-            t.start()
+    with _lease_lock:
+        lease = _read_json(_lease_path())
+        if lease and child_session_id and lease.get("child") == child_session_id:
+            _lease_path().unlink(missing_ok=True)
 
 
-def _route_manual(task: dict, cands: dict) -> dict:
-    """Route for a '#sub:<name>' tag in the task's goal or context, or None when there is none. Jev is not asked.
-    A local choice that cannot run now is refused (the parent sees the error), not silently moved elsewhere."""
+def _route_manual(task: Mapping, cands: dict, local: dict | None) -> dict | None:
+    """Honor the first '#sub:<name>' in the task, or refuse it rather than silently rerouting."""
     from agent.delegation_provider import DelegationRouteError
     text = f"{task.get('goal') or ''}\n{task.get('context') or ''}"
-    models, cloud = _local_models(), router.tag_index(list(cands))
+    local_tag, cloud = _local_alias().removeprefix("local-"), router.tag_index(cands)
     for scope, name in router.find_tags(text):
         if scope != "sub":
             continue
         row = {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "manual": name}
-        if name in models:
-            lr = _local_route()
-            if not lr:
-                raise DelegationRouteError(f"#sub:{name}: local_alias 설정이 없습니다")
-            busy = _local_busy(lr)
-            if busy:
-                raise DelegationRouteError(f"#sub:{name}: {LOCAL_LABEL} 불가({busy}). 잠시 후 다시 보내거나 태그를 빼세요")
-            target = {**lr, "model": models[name]["model"]}
-            why = f"수동 #sub:{name}"
-            if _switch("status", 10)[1] != name:
-                t0 = time.time()
-                rc, msg = _switch(name)
-                if rc != 0:
-                    raise DelegationRouteError(f"#sub:{name}: 로컬 교체 실패({msg[:80]}). 태그를 빼고 다시 보내세요")
-                why += f" · 교체 {round(time.time() - t0)}초"
-            return _go_local(task, target, row, why)
+        if name == local_tag:
+            if not local:
+                raise DelegationRouteError(f"#sub:{name}: local_alias 설정을 확인하세요")
+            reason = _local_unavailable(local, task)
+            if not reason:
+                result, reason = _go_local(task, local, row, f"수동 #sub:{name}")
+                if result:
+                    return result
+            raise DelegationRouteError(f"#sub:{name}: {LOCAL_LABEL} 불가({reason}). 원인을 확인하거나 태그를 빼세요")
         if name in cloud:
             c = cands[cloud[name]]
             _log({**row, "model": cloud[name]})
             return {"provider": c["provider"], "model": c["model"], "label": f"jev: 수동 선택 #sub:{name}"}
-        raise DelegationRouteError(f"#sub:{name}: 허용 목록(또는 local_models)에 없는 이름입니다")
+        raise DelegationRouteError(f"#sub:{name}: 허용 목록 또는 로컬 별칭에 없는 이름입니다")
     return None
 
 
-def _route_task(task: dict, cands: dict, default: dict) -> dict:
-    effort_cfg = _effort()
-    aa = _aa(block=False)
-    usage = _usage({c["provider"] for c in cands.values()}, block=False)
+def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None) -> dict:
+    providers = {c["provider"] for c in cands.values()}
+    usage = _usage(providers, block=False) if providers else {}
     row = {"ts": round(time.time()), "kind": "task", "task": task.get("index")}
-    tier, local, offer, note = str(task.get("jev_tier") or "").upper(), _local_route(), {}, ""
-    if local and tier == "F":
-        note = f" · F 등급({LOCAL_LABEL} 제외)"
-    if local and tier != "F":
-        busy = _local_busy(local)
-        why = router.local_first(tier, router.all_low(usage, {c["provider"] for c in cands.values()}))
-        if not busy:
-            offer = _local_options(local)
-            if why and offer:  # L / low quota: the model already loaded, never a swap
-                route = next((v[0] for v in offer.values() if v[2]), next(iter(offer.values()))[0])
-                return _go_local(task, route, row, why)
-        note = f" · {LOCAL_LABEL} 불가({busy})" if busy else ""
-    kept = router.drop_low_quota(cands, usage)  # low-quota provider is not offered while another one has room
-    skipped = {c["provider"] for c in cands.values()} - {c["provider"] for c in kept.values()}
-    extra = _extra()
+    tier, offer, note = str(task.get("jev_tier") or "").upper(), "", ""
+    if local:
+        if tier == "F":
+            note = f" · F 등급({LOCAL_LABEL} 제외)"
+        else:
+            reason = _local_unavailable(local, task)
+            if not reason:
+                why = router.local_first(tier, router.all_low(usage, providers))
+                if why:
+                    result, reason = _go_local(task, local, row, why)
+                    if result:
+                        return result
+                else:
+                    offer = router.key(local)
+            if reason:
+                note = f" · {LOCAL_LABEL} 불가({reason})"
+    if not cands:
+        if note:
+            from agent.delegation_provider import DelegationRouteError
+            raise DelegationRouteError(f"허용 목록에 다른 모델이 없습니다{note}")
+        return {**default, "label": "jev: 허용 목록 없음 → 기본 경로"}
+
+    kept = router.drop_low_quota(cands, usage)
+    skipped = providers - {c["provider"] for c in kept.values()}
+    effort_cfg, aa, extra = _effort(), _aa(block=False), _extra()
     options = router.options(list(kept.values()), aa, usage, effort_cfg, extra)
-    models = _local_models()
-    for k, (lr, target, loaded) in offer.items():
-        slug = router.aa_slug(lr["model"], "max")
-        facts = (models.get(target) or {}).get("note", "") if target else ""
-        where = "" if not target else " | 지금 적재됨" if loaded else " | 교체 필요(약 30초 대기)"
-        options[k] = f"{router.bench_text(aa.get(slug), extra.get(slug))} | {router.LOCAL_NOTE}" \
-                     + (f" | {facts}" if facts else "") + where
+    if local and offer:
+        slug = router.aa_slug(local["model"], "max")
+        options[offer] = f"{router.bench_text(aa.get(slug), extra.get(slug))} | {router.LOCAL_NOTE}"
     route, key = _jev_key()
     try:
         state = pol.task_state(task.get("goal") or "", task.get("context") or "", bool(_cfg("send_context", True)))
@@ -723,18 +719,16 @@ def _route_task(task: dict, cands: dict, default: dict) -> dict:
         p = pol.pick_task(r.answers, list(options))
     except jevmod.JevError as exc:
         _log({**row, "error": exc.reason()})
+        if note and (default.get("provider") not in providers or default.get("base_url")):
+            # An inherited/default route can be the excluded local model.
+            return {**next(iter(kept.values())), "label": f"jev 실패({exc.reason()}) → 허용 목록 첫 후보{note}"}
         return {**default, "label": f"jev 실패({exc.reason()}) → 기본 경로{note}"}
-    if p["choice"] in offer:
-        lr, target, loaded = offer[p["choice"]]
-        why = f"jev {round(p['confidence'] * 100)}%"
-        if not loaded:
-            t0 = time.time()
-            rc, msg = _switch(target)
-            if rc != 0:
-                _log({**row, "error": f"local switch {target}: {msg}"[:300]})
-                return {**default, "label": f"{why} · {LOCAL_LABEL} 교체 실패({msg[:80]}) → 기본 경로{note}"}
-            why += f" · 교체 {round(time.time() - t0)}초"
-        return _go_local(task, lr, row, why)
+    if local and p["choice"] == offer:
+        result, reason = _go_local(task, local, row, f"jev {round(p['confidence'] * 100)}%")
+        if result:
+            return result
+        note = f" · {LOCAL_LABEL} 불가({reason})"
+        p = pol.pick_task(r.answers, list(kept))
     c = cands[p["choice"]]
     runner = f" · 차순위 {p['runner_up'].split('/', 1)[-1]}" if p["runner_up"] else ""
     _log({**row, "model": p["choice"], "effort": p["effort"], "confidence": round(p["confidence"], 3),
