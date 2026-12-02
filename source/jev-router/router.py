@@ -152,6 +152,27 @@ def price(model: str, aa: dict, effort: str):
     return None
 
 
+# Manual model tags: "#name" in a user message (main turn), "#sub:name" in a delegated task. A tag is only honoured
+# when the name is known (allowed model short name or local_models key), so ordinary #hashtags are ignored.
+TAG_RE = re.compile(r"(?<![\w/&])#(sub:)?([A-Za-z0-9][\w.\-]*)")
+
+
+def find_tags(text: str) -> list:
+    """[(scope 'main' | 'sub', name)] for every tag in text, in order."""
+    return [("sub" if m.group(1) else "main", m.group(2)) for m in TAG_RE.finditer(text or "")]
+
+
+def tag_index(keys) -> dict:
+    """short name (model part or full key) -> provider/model key; names that map to two models are dropped."""
+    idx, clash = {}, set()
+    for k in keys:
+        for name in {k, k.split("/", 1)[-1]}:
+            if name in idx and idx[name] != k:
+                clash.add(name)
+            idx.setdefault(name, k)
+    return {n: k for n, k in idx.items() if n not in clash}
+
+
 def render_widget(template: str, available: dict, saved: list, message: str = "", facts: dict = None) -> str:
     data = json.dumps({"available": available, "saved": saved, "message": message, "facts": facts or {}},
                       ensure_ascii=False)

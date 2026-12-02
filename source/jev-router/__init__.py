@@ -228,7 +228,8 @@ def on_pre_llm_call(**kw):
         return None
     with _lock:
         s = _session.setdefault(session_id, {"recent": [], "current": None})
-        _turn[turn_id] = {"state": pol.build_state(text, s["recent"], bool(_cfg("send_context", True)))}
+        _turn[turn_id] = {"state": pol.build_state(text, s["recent"], bool(_cfg("send_context", True))),
+                          "manual": _manual_main(text)}
         s["recent"] = (s["recent"] + [text])[-2:]
         for k in list(_turn)[: max(0, len(_turn) - _MAX_TURNS)]:
             _turn.pop(k, None)
@@ -236,6 +237,20 @@ def on_pre_llm_call(**kw):
     agent = _find_agent(session_id)
     if agent is not None:
         _guarded_decide(_turn[turn_id], session_id, agent=agent)
+    return None
+
+
+def _manual_main(text: str):
+    """Model named by a '#name' tag in the user message (allowed cloud model), 'local:<name>' for a local_models
+    name (refused on the main turn), or None. Only known names count, so ordinary #hashtags are ignored."""
+    cloud = router.tag_index([router.key(c) for c in router.load(_config_path())])
+    local = _local_models()
+    for scope, name in router.find_tags(text):
+        if scope == "main":
+            if name in cloud:
+                return cloud[name]
+            if name in local:
+                return f"local:{name}"
     return None
 
 
@@ -328,15 +343,29 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     options = router.options(ladder, aa, usage, effort_cfg, _extra())
     cur = s.get("current")
     current = keys.index(cur) if cur in keys else keys.index(live) if live in keys else None
-    route, key = _jev_key()
-    try:
-        r = jevmod.ask(data["state"], pol.turn_questions(options), key=key, route=route,
-                       timeout=float(_cfg("timeout_s", TURN_TIMEOUT)))
-    except jevmod.JevError as exc:
-        data["error"] = exc.reason()
+    manual = data.get("manual")
+    if manual and manual.startswith("local:"):
+        data["error"] = "메인 대화는 로컬 모델 태그(#%s)를 지원하지 않습니다. 허용 목록의 클라우드 모델 이름을 쓰세요" % manual[6:]
         return
-    prices = {k: router.price(k.split("/", 1)[1], aa, effort_cfg) for k in keys}
-    d = pol.decide(r.answers, keys, current, ms=r.ms, prices=prices, prefix=s.get("prefix", 0))
+    if manual and manual not in keys:
+        data["error"] = f"#{manual.split('/', 1)[-1]} 모델을 이 세션에서 쓸 수 없습니다"
+        return
+    route, key = _jev_key()
+    r = None
+    if manual:  # the user's tag decides: Jev is not asked
+        eff = effort_cfg if effort_cfg in pol.EFFORTS else "medium"
+        d = pol.Decision(ladder=keys, tier=keys.index(manual), effort=eff, asked=keys.index(manual),
+                         probs=[1.0 if k == manual else 0.0 for k in keys], cont=0.0, stakes=0.0,
+                         tags=[f"수동 #{manual.split('/', 1)[-1]}"], current=current if current is not None else 0)
+    else:
+        try:
+            r = jevmod.ask(data["state"], pol.turn_questions(options), key=key, route=route,
+                           timeout=float(_cfg("timeout_s", TURN_TIMEOUT)))
+        except jevmod.JevError as exc:
+            data["error"] = exc.reason()
+            return
+        prices = {k: router.price(k.split("/", 1)[1], aa, effort_cfg) for k in keys}
+        d = pol.decide(r.answers, keys, current, ms=r.ms, prices=prices, prefix=s.get("prefix", 0))
     target_provider, target = d.key.split("/", 1)
     if agent is not None and target_provider != provider:
         try:
@@ -346,7 +375,7 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
             return
         provider = str(agent.provider or "")
         data["provider"] = provider
-    data.update(decision=d, jev_ms=r.ms, jev_tokens=r.usage.get("input_tokens"),
+    data.update(decision=d, jev_ms=r.ms if r else 0, jev_tokens=r.usage.get("input_tokens") if r else None,
                 p_run=router.price(target, aa, effort_cfg),
                 p_base=router.price(data["session_model"], aa, effort_cfg))
     s["current"], s["last"] = d.key, data
@@ -496,7 +525,8 @@ def _make_backend():
                 return {"provider": pick["provider"], "model": pick["model"], "label": "jev: 사용자 지정"}
             if not cands:
                 return {**default, "label": "jev: 허용 목록 없음 → 기본 경로"}
-            return _route_task(task, cands, default)
+            manual = _route_manual(task, cands)
+            return manual if manual else _route_task(task, cands, default)
 
     return JevBackend()
 
@@ -621,6 +651,40 @@ def on_subagent_stop(child_session_id=None, **_):
             t = threading.Timer(_idle_s(), _revert_idle)
             t.daemon = True
             t.start()
+
+
+def _route_manual(task: dict, cands: dict) -> dict:
+    """Route for a '#sub:<name>' tag in the task's goal or context, or None when there is none. Jev is not asked.
+    A local choice that cannot run now is refused (the parent sees the error), not silently moved elsewhere."""
+    from agent.delegation_provider import DelegationRouteError
+    text = f"{task.get('goal') or ''}\n{task.get('context') or ''}"
+    models, cloud = _local_models(), router.tag_index(list(cands))
+    for scope, name in router.find_tags(text):
+        if scope != "sub":
+            continue
+        row = {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "manual": name}
+        if name in models:
+            lr = _local_route()
+            if not lr:
+                raise DelegationRouteError(f"#sub:{name}: local_alias 설정이 없습니다")
+            busy = _local_busy(lr)
+            if busy:
+                raise DelegationRouteError(f"#sub:{name}: {LOCAL_LABEL} 불가({busy}). 잠시 후 다시 보내거나 태그를 빼세요")
+            target = {**lr, "model": models[name]["model"]}
+            why = f"수동 #sub:{name}"
+            if _switch("status", 10)[1] != name:
+                t0 = time.time()
+                rc, msg = _switch(name)
+                if rc != 0:
+                    raise DelegationRouteError(f"#sub:{name}: 로컬 교체 실패({msg[:80]}). 태그를 빼고 다시 보내세요")
+                why += f" · 교체 {round(time.time() - t0)}초"
+            return _go_local(task, target, row, why)
+        if name in cloud:
+            c = cands[cloud[name]]
+            _log({**row, "model": cloud[name]})
+            return {"provider": c["provider"], "model": c["model"], "label": f"jev: 수동 선택 #sub:{name}"}
+        raise DelegationRouteError(f"#sub:{name}: 허용 목록(또는 local_models)에 없는 이름입니다")
+    return None
 
 
 def _route_task(task: dict, cands: dict, default: dict) -> dict:

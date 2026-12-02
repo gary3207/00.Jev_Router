@@ -475,6 +475,24 @@ class LocalTest(Base):
         self.assertEqual(self.route("L")["provider"], "openai-codex")
         self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
 
+    def route_goal(self, goal):
+        return plugin._make_backend().route_task({"goal": goal}, {"model": ""})
+
+    def test_sub_local_tag_switches_when_not_loaded(self):
+        self.two_models("flash")
+        r = self.route_goal("write tests #sub:glm53")
+        self.assertEqual((r["model"], self.switched), ("glm-5.3", ["status", "glm53"]))
+        self.assertTrue(r["label"].startswith("로컬(수동 #sub:glm53 · 교체"))
+        self.assertEqual(self.asked, [])  # Jev is not asked
+
+    def test_sub_local_tag_refused_when_busy_never_moved(self):
+        self.two_models("flash")
+        self.slots[0] = {"is_processing": True}
+        with self.assertRaises(Exception) as cm:
+            self.route_goal("#sub:glm53 do it")
+        self.assertIn("다른 요청 처리 중", str(cm.exception))
+        self.assertEqual(self.switched, [])
+
     quota = BackendTest.quota
 
 class QuotaTest(Base):
@@ -486,6 +504,50 @@ class QuotaTest(Base):
         plugin._usage(["anthropic"])  # main turn asks for one provider
         got = plugin._usage(["anthropic", "openai-codex"], block=False)  # subagent route, never waits
         self.assertIn("97% 남음", plugin.router.quota_text(got["openai-codex"]))
+
+
+class TagTest(Base):
+    """'#name' on the main turn and '#sub:name' in a delegated task pick the model without Jev."""
+
+    def setUp(self):
+        super().setUp()
+        self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+        self._switch_provider = plugin._switch_provider
+        plugin._switch_provider = lambda agent, provider, model: None  # no live agent in tests
+
+    def tearDown(self):
+        super().tearDown()
+        plugin._switch_provider = self._switch_provider
+
+    def test_main_tag_resolves_allowed_model_and_ignores_hashtags(self):
+        self.assertEqual(plugin._manual_main("#gpt-6-sol 설계 검토"), "openai-codex/gpt-6-sol")
+        self.assertIsNone(plugin._manual_main("이슈 #12 확인"))  # unknown name: an ordinary hashtag
+        self.assertIsNone(plugin._manual_main("see /docs#gpt-6-sol"))  # inside a path/URL: not a tag
+
+    def test_main_tag_decides_without_asking_jev(self):
+        agent = types.SimpleNamespace(provider="anthropic", model="claude-haiku-5-5")
+        data = {"state": {}, "manual": "openai-codex/gpt-6-sol"}
+        plugin._decide_turn(data, "tag-s1", agent, "anthropic", "claude-haiku-5-5")
+        self.assertEqual(self.asked, [])
+        self.assertEqual(data["decision"].key, "openai-codex/gpt-6-sol")
+        self.assertIn("수동 #gpt-6-sol", data["decision"].line())
+
+    def test_main_local_tag_is_refused_with_reason(self):
+        agent = types.SimpleNamespace(provider="anthropic", model="claude-haiku-5-5")
+        data = {"state": {}, "manual": "local:glm53"}
+        plugin._decide_turn(data, "tag-s2", agent, "anthropic", "claude-haiku-5-5")
+        self.assertNotIn("decision", data)
+        self.assertIn("지원하지 않습니다", data["error"])
+
+    def test_sub_tag_cloud_model_skips_jev(self):
+        r = plugin._make_backend().route_task({"goal": "write tests #sub:claude-haiku-5-5"}, {"model": ""})
+        self.assertEqual((r["provider"], r["model"]), ("anthropic", "claude-haiku-5-5"))
+        self.assertEqual(self.asked, [])
+
+    def test_sub_tag_unknown_name_is_refused(self):
+        with self.assertRaises(Exception) as cm:
+            plugin._make_backend().route_task({"goal": "x #sub:nope"}, {"model": ""})
+        self.assertIn("허용 목록", str(cm.exception))
 
 
 class ReportTest(unittest.TestCase):

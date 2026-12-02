@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.8.0
+version: 0.9.0
 author: gary3207
 license: MIT
 ---
@@ -103,6 +103,14 @@ task at a time. It is never used for main turns.
    `NEEDS_INPUT:` or no change, re-run that task once with `jev_tier: F` and the local attempt's notes in context.
 5. Plugin code loads once per process: after updating the plugin, restart the gateway (`hermes gateway restart`; also
    serves `hermes chat`) and start a new desktop session, or the old routing keeps running.
+
+## Manual model tags (0.9.0)
+
+The user can name a model in the message; Jev is then not asked for that turn or task.
+- Main turn: `#<name>` in the user message, e.g. `#gpt-6-sol 설계 검토`. Allowed cloud models only; a local name is refused.
+- Subagent: `#sub:<name>` in the task goal or context, e.g. `#sub:glm53 테스트 작성`. Local names (`local_models` keys) and allowed cloud short names work.
+- Unknown names on the main turn are ignored (ordinary hashtags). An unknown `#sub:` name refuses the task. A local
+  choice that is busy is refused with the reason, never silently moved to Frontier. Full guide: README 「수동 모델 선택 태그」.
 
 ## Reports
 
