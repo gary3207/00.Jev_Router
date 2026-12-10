@@ -1,4 +1,4 @@
-# Hermes_Plugin_00.Jev_Router
+# 00.Jev_Router
 
 TypeSafe **Jev**가 **사용자가 허용한 모델** 중에서 모델과 reasoning effort를 고릅니다. 대상은 두 가지입니다.
 
@@ -22,6 +22,7 @@ Jev에는 모델마다 **Artificial Analysis(AA) 벤치마크·가격**과 **구
 |---|---|
 | `/jev` | 상태, 이 세션의 최근 결정, 최근 24시간 리포트 |
 | `/jev setup` | Jev 키 확인과 시험 호출 → 메인 턴 라우팅 켜기 → `delegation.backend: jev` 설정 |
+| `/jev model` | 허용 모델·로컬 모델을 처음 설정할 때처럼 다시 고름(프로바이더 선택 → 모델을 고르면 허용/해제 → 저장). 에이전트 턴 없이 동작하며, 선택 창을 쓸 수 없는 화면에서는 아무것도 바꾸지 않음 |
 | `/jev doctor` | 키(값은 표시하지 않음)·Jev 응답·허용 모델·AA·backend 점검 |
 | `/jev on` / `/jev off` | 메인 턴 라우팅 켜기/끄기 |
 | `/jev quiet` | 표시줄 숨기기/보이기 |
@@ -144,7 +145,7 @@ API 키, Hermes 설정, 대화 DB, 허용 목록(`candidates.json`), 사용 기�
 
 ### 2. 플러그인 설치·활성화
 ```text
-hermes plugins install gary3207/Hermes_Plugin_00.Jev_Router/source/jev-router --enable
+hermes plugins install gary3207/00.Jev_Router/source/jev-router --enable
 hermes plugins list --plain --no-bundled
 ```
 특정 버전을 재현하려면 `--ref <commit SHA>`를 붙입니다. 같은 이름의 플러그인이 이미 있으면 먼저 차이를 확인하세요. 무조건 `--force`로 덮어쓰지 않습니다. 0.4.x에서 쓰던 Jev MCP 서버는 더 이상 필요하지 않습니다.
@@ -153,6 +154,7 @@ hermes plugins list --plain --no-bundled
 **새 세션**을 열고 `jev-model-router 설정해줘`라고 요청합니다.
 - 데스크톱 앱에서는 채팅 안에 체크박스 선택 화면이 나타납니다. 허용할 모델만 체크하고 **저장**을 누르면 됩니다.
 - 메신저나 CLI에서는 clarify 다중 선택으로 고릅니다.
+- 로컬 모델은 허용 목록이 아니라 Hermes `model_aliases` 중 `model`·`base_url`(custom 엔드포인트)이 있는 항목에서 하나를 고릅니다. 선택 창의 "로컬 모델" 항목이나 `/jev model`로 바꾸면 `local_alias` 설정에 저장되며, 서브 에이전트 위임에만 쓰입니다.
 - 저장할 때 이 환경에서 인증된 모델 목록과 대조해 검증합니다. 저장 위치는 `$HERMES_HOME/jev-router/candidates.json`이며 프로필별로 따로 저장됩니다.
 - 선택 화면은 처음 설정할 때만 나타납니다. 이후 목록 갱신은 Kanban의 AA 재선정 작업이 맡습니다.
 
@@ -226,6 +228,7 @@ provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만�
 ## 변경 이력
 | 버전 | 내용 |
 |---|---|
+| 0.11.0 | `/jev model`로 허용 모델·로컬 모델 재선택. 선택 창에서 custom 엔드포인트 로컬 모델(`model_aliases`) 선택. 저장된 뒤에도 선택 창 재사용. 로컬 GGUF 모델의 AA 점수 매칭·표시. 선택 창이 최신 Codex 모델(계정 확인 필요)을 빠뜨리지 않도록 모델 목록을 최신으로 읽음 |
 | 0.10.0 | 로컬 별칭 한 개만 사용. 교체·유휴 복귀 제거. 위임 입력 예산을 확인하고 초과 시 자동 배정에서 제외하거나 수동 로컬 태그 거부 |
 | 0.9.0 | 수동 모델 선택 태그: 메인 `#이름`, 서브 `#sub:이름`. 태그 모델은 Jev를 묻지 않고 사용. 로컬 태그는 교체 후 위임, 불가하면 거부 |
 | 0.8.0 | 로컬 모델 여러 개(`local_models`, `local_switch`, `local_idle_revert_s`): 모델별 Jev 선택지(AA·평가별 점수·적재 상태), 안 떠 있는 모델 선택 시 교체 후 위임, 교체 실패 시 기본 경로, 유휴 시 기본 모델 복귀. 평가별 점수 라벨에 Terminal-Bench 4.1 추가 |

@@ -30,7 +30,8 @@
 <script>
 (() => {
   const DATA = __DATA__;
-  const F = Object.assign({ effort: "medium", bench: {}, quota: {} }, DATA.facts);
+  const F = Object.assign({ effort: "medium", bench: {}, quota: {}, local: {}, local_alias: "" }, DATA.facts);
+  let localAlias = F.local_alias;
   const key = (p, m) => p + "/" + m;
   const chosen = new Set(DATA.saved.map(c => key(c.provider, c.model)));
   const list = document.getElementById("list");
@@ -58,12 +59,27 @@
     list.append(det);
   }
 
+  if (Object.keys(F.local).length) {  // custom-endpoint models (Hermes model_aliases): one for subagents, or none
+    const det = document.createElement("details"), sum = document.createElement("summary");
+    det.open = true; sum.append("로컬 모델", Object.assign(document.createElement("span"), { className: "muted", textContent: " · 서브 에이전트 전용, 1개" })); det.append(sum);
+    for (const [alias, text] of [["", "사용 안 함"], ...Object.entries(F.local)]) {
+      const row = document.createElement("div"), lab = document.createElement("label");
+      row.className = "row"; row.dataset.local = "1";
+      const rb = Object.assign(document.createElement("input"), { type: "radio", name: "local", checked: alias === localAlias });
+      rb.addEventListener("change", () => { localAlias = alias; });
+      const name = document.createElement("code"); name.textContent = alias || "사용 안 함";
+      const facts = document.createElement("span"); facts.className = "facts muted"; facts.textContent = alias ? text : "";
+      lab.append(rb, " ", name); row.append(lab, facts); det.append(row);
+    }
+    list.append(det);
+  }
+
   function count() { document.getElementById("count").textContent = `선택 ${chosen.size}개`; }
   document.getElementById("q").addEventListener("input", e => {
     const q = e.target.value.trim().toLowerCase();
     list.querySelectorAll("details").forEach(d => {
-      let any = false;
-      d.querySelectorAll(".row").forEach(r => { const hit = !q || r.dataset.text.includes(q); r.style.display = hit ? "" : "none"; any ||= hit; });
+      let any = !d.querySelector(".row:not([data-local])");  // local section has no searchable rows: always visible
+      d.querySelectorAll(".row:not([data-local])").forEach(r => { const hit = !q || r.dataset.text.includes(q); r.style.display = hit ? "" : "none"; any ||= hit; });
       d.style.display = any ? "" : "none"; if (q) d.open = any;
     });
   });
@@ -71,7 +87,7 @@
     const candidates = [...chosen].map(k => { const i = k.indexOf("/"); return { provider: k.slice(0, i), model: k.slice(i + 1) }; });
     if (!candidates.length) { alert("모델을 하나 이상 선택하세요."); return; }
     e.target.disabled = true; e.target.textContent = "저장 요청 중…";
-    window.hermes.send("jev-router save " + JSON.stringify({ candidates }));
+    window.hermes.send("jev-router save " + JSON.stringify(Object.keys(F.local).length ? { candidates, local_alias: localAlias } : { candidates }));
   });
   count();
 })();

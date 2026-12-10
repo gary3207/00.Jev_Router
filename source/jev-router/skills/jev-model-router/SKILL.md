@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.10.0
+version: 0.11.0
 author: gary3207
 license: MIT
 ---
@@ -24,14 +24,15 @@ benchmark scores, price and live subscription quota. It works in two places, wit
    "Start-Process notepad.exe -ArgumentList '\"<env_path>\"'"`). Never read, print, or accept a key in chat. After
    they save it, run `status` again; only `aa_key_set` and `aa_data` are checked. Without AA scores main-turn routing
    is skipped (it needs a weakest -> strongest order) and subagent picks see quota only.
-1. `jev_router_models action=show`. If allowed models already exist, skip to step 5. Never show the picker
-   again: `action=widget` refuses once a list is saved.
+1. `jev_router_models action=show`. If allowed models already exist, skip to step 5 unless the user asks to change
+   them. Then `action=widget` reopens the picker with the saved list preselected. This skill invoked with the
+   argument `model` (`/jev-router:jev-model-router model`) means "re-pick": go straight to `action=widget`.
 2. **Desktop app (default):** call `jev_router_models action=widget`. Put the returned `show` line
    (`::preview{file="..."}`) alone on its own line in your reply, and add one sentence asking the user to check the
    models they allow and press 저장. Scores and quota are shown for reference only; there are no tiers.
 3. When a hidden user turn arrives that starts with `jev-router save `, parse the JSON after it and call
-   `jev_router_models action=save` with its `candidates`. Answer in one line (for example "저장됨: 5개" or the error
-   details). Do not show the picker again.
+   `jev_router_models action=save` with its `candidates` and, when present, its `local_alias` (a model_aliases name; empty = local off). Answer in one line (for example "저장됨: 5개" or the error
+   details).
 4. **Fallback (no widget surface: messaging, CLI):** call `action=available`, then let the USER check models with
    `clarify` multi_select. Ask one question per provider, with at most 4 models per question and 5 questions per
    call. Then call `action=save`.
@@ -40,6 +41,10 @@ benchmark scores, price and live subscription quota. It works in two places, wit
    Slash commands are the user's to type; you cannot run them.
 
 ## Updating the list after first setup
+
+The user can re-pick at any time: `/jev model` (a choice loop, no agent turn) or ask you to reopen the picker
+(`action=widget`, saved list and local model preselected). The local model is not part of the allowed list: it is a
+Hermes `model_aliases` entry with `base_url` (see `local` in `action=available`), stored as `local_alias`.
 
 The AA refresh (Kanban job "JEV router 모델 재선정", run when the user moves its card to Ready) updates the list
 without the picker. It applies only firm recommendations (add / replace A→B / remove), keeps "검토" items as they

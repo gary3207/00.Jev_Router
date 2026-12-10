@@ -50,9 +50,17 @@ def validate(candidates: list, available: dict) -> list:
     return errors
 
 
+def local_choices(aliases) -> dict:
+    """{alias: entry} of Hermes model_aliases a local llama-server route can be built from (custom endpoint)."""
+    return {a: v for a, v in (aliases or {}).items() if isinstance(v, dict) and v.get("model") and v.get("base_url")}
+
+
 def aa_slug(model: str, effort: str) -> str:
     # shortcut: AA slug derived by rule (vendor prefix, dots, -900k variants); add an alias table if AA renames
-    base = re.sub(r"-\d+k$", "", model.split("/")[-1].lower().replace(".", "-"))
+    name = model.split("/")[-1].lower()
+    # local GGUF file: Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf -> qwen4-35b-a3b (drop shard and quant suffixes)
+    name = re.sub(r"(-ud)?-(i?q\d\w*|bf16|f16|f32|mxfp4\w*)$", "", re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", name))
+    base = re.sub(r"-\d+k$", "", name.replace(".", "-"))
     return base + EFFORT_SUFFIX.get(effort, "-medium")
 
 

@@ -602,5 +602,69 @@ class SwitchCostTest(unittest.TestCase):
         self.assertAlmostEqual(written["actual"], 6.25)  # 5 x 1.25
 
 
+class PickModelsTest(Base):
+    """`/jev model` and the save tool: cloud list plus the local (custom endpoint) model."""
+    ALIAS = {"model": "/m/qwen4.gguf", "provider": "custom", "base_url": "http://127.0.0.1:8081/v1"}
+
+    def setUp(self):
+        super().setUp()
+        CONFIG["model_aliases"] = {"local-qwen4": self.ALIAS, "opus": {"model": "claude-opus-5", "provider": "anthropic"}}
+        sys.modules["hermes_cli.config"].load_config_readonly = lambda: CONFIG
+        self._available = plugin._available
+        plugin._available = lambda: {"anthropic": ["claude-haiku-5-5", "claude-opus-5-5"], "nous": ["x"]}
+        self.save("anthropic/claude-haiku-5-5", "gone/old")
+        self.menus = []
+
+    def tearDown(self):
+        super().tearDown()
+        plugin._available = self._available
+        CONFIG.pop("model_aliases", None)
+
+    def run_cmd(self, *picks):
+        script = iter(picks)
+
+        def ask(question, choices):
+            self.menus.append((question, choices))
+            return next(script, None)
+        plugin._ctx = Ctx(local_alias="")
+        plugin._ctx.ask_choice = ask
+        return plugin.jev_command("model")
+
+    def test_only_custom_endpoint_aliases_are_local_choices(self):
+        self.assertEqual(list(plugin._local_aliases()), ["local-qwen4"])
+
+    def test_toggle_model_pick_local_and_save(self):
+        out = self.run_cmd("anthropic", "claude-opus-5-5", "__back__", "__local__", "local-qwen4", "__save__")
+        keys = [plugin.router.key(c) for c in plugin.router.load(plugin._config_path())]
+        self.assertEqual(sorted(keys), ["anthropic/claude-haiku-5-5", "anthropic/claude-opus-5-5"])  # gone/old dropped
+        self.assertEqual(plugin._ctx.settings["local_alias"], "local-qwen4")
+        self.assertIn("저장됨: 허용 2개 · 로컬 local-qwen4", out)
+        self.assertIn("1개는 제외", out)
+        labels = [c["label"] for c in self.menus[1][1]]  # the model menu marks the saved haiku
+        self.assertEqual(labels[:2], ["✓ claude-haiku-5-5", "  claude-opus-5-5"])
+
+    def test_cancel_or_no_asker_changes_nothing(self):
+        before = plugin._config_path().read_text()
+        self.assertIn("변경하지 않았습니다", self.run_cmd("__cancel__"))
+        self.assertIn("변경하지 않았습니다", self.run_cmd())  # no answer: surface cannot ask
+        self.assertEqual(plugin._config_path().read_text(), before)
+
+    def test_desktop_local_session_skips_the_picker(self):
+        plugin._ctx = Ctx(local_alias="")
+        plugin._ctx.ask_choice = lambda *a: self.fail("Desktop must not be asked")
+        self.assertEqual(plugin.jev_command("model", platform="local"), plugin.PICK_IN_CHAT)
+
+    def test_save_rejects_unknown_local_alias_and_keeps_list(self):
+        before = plugin._config_path().read_text()
+        out = json.loads(plugin._models({"action": "save", "local_alias": "opus",
+                                         "candidates": [{"provider": "anthropic", "model": "claude-opus-5-5"}]}))
+        self.assertEqual(out["error"], "not saved")
+        self.assertEqual(plugin._config_path().read_text(), before)
+        plugin._ctx = Ctx(local_alias="local-qwen4")
+        ok = json.loads(plugin._models({"action": "save", "local_alias": "",
+                                        "candidates": [{"provider": "anthropic", "model": "claude-opus-5-5"}]}))
+        self.assertEqual((ok["saved"], ok["local_alias"]), (1, ""))
+
+
 if __name__ == "__main__":
     unittest.main()

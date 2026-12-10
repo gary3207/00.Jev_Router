@@ -40,16 +40,32 @@ class StatusTest(unittest.TestCase):
         self.assertIn("조회에 실패", st["help"])
         self.assertNotIn("secret-123", repr(st))
 
-    def test_widget_refused_after_first_setup(self):
+    def test_widget_reopens_after_save(self):
+        # Saved list must not block the picker; it is passed on so the saved models render preselected.
+        import tempfile
         saved = [{"provider": "p", "model": "m"}]
-        orig = (plugin._available, plugin._effort, plugin.router.load)
-        plugin._available, plugin._effort, plugin.router.load = (lambda: {"p": ["m"]}), (lambda: "medium"), (lambda _p: saved)
+        names = ("_available", "_effort", "_aa", "_usage", "_extra", "_aa_status", "_home")
+        orig = {n: getattr(plugin, n) for n in names}
+        orig_load = plugin.router.load
+        tmp = Path(tempfile.mkdtemp())
+        plugin._available = lambda: {"p": ["m"]}
+        plugin._effort = lambda: "medium"
+        plugin._aa = lambda: {}
+        plugin._usage = lambda _avail: {}
+        plugin._extra = lambda: {}
+        plugin._aa_status = lambda _aa: {"help": ""}
+        plugin._home = lambda: tmp
+        plugin.router.load = lambda _p: saved
         try:
             out = json.loads(plugin._models({"action": "widget"}))
+            html = (tmp / "setup.html").read_text(encoding="utf-8")
         finally:
-            plugin._available, plugin._effort, plugin.router.load = orig
-        self.assertIn("first setup", out["error"])
-        self.assertNotIn("show", out)
+            for n, f in orig.items():
+                setattr(plugin, n, f)
+            plugin.router.load = orig_load
+        self.assertNotIn("error", out)
+        self.assertIn("show", out)
+        self.assertIn('"saved": [{"provider": "p", "model": "m"}]', html)
 
 
 if __name__ == "__main__":

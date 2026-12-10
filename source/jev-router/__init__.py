@@ -7,7 +7,7 @@ the user allowed, using Artificial Analysis benchmarks and live subscription quo
               transform_llm_output adds a one-line header. Fails open: any error leaves the turn unchanged.
   subagents   delegation backend "jev" (delegation.backend: jev): delegate_task asks Jev per task and runs the
               child on the chosen provider/model/effort. Jev failure -> the default delegation route.
-  /jev        status, setup, doctor, on/off, quiet, context on/off, report.
+  /jev        status, setup, model (re-pick allowed models and the local model), doctor, on/off, quiet, context, report.
 """
 from __future__ import annotations
 
@@ -193,7 +193,9 @@ def _effort() -> str:
 def _available() -> dict:
     # shortcut: private Hermes helper (no public "authenticated models" API yet); revisit on Hermes updates
     from hermes_cli.model_switch_providers import list_authenticated_providers
-    return {p["slug"]: list(p.get("models") or []) for p in list_authenticated_providers(non_blocking_catalogs=True)}
+    # Blocking read: the cache-only path hides account-gated models (gpt-6.2-sol/astra) whenever the catalog is
+    # stale. Only user actions (picker, save, /jev model) call this, never routing, so a short live fetch is fine.
+    return {p["slug"]: list(p.get("models") or []) for p in list_authenticated_providers()}
 
 
 def _log(row: dict) -> None:
@@ -554,20 +556,28 @@ def _local_alias() -> str:
     return str(_cfg("local_alias", "") or "")
 
 
-def _local_route() -> dict | None:
-    """Route for the local model from Hermes model_aliases[<local_alias>], or None when not configured."""
-    alias = _local_alias()
-    if not alias:
-        return None
+def _local_aliases() -> dict:
+    """Selectable local models: Hermes model_aliases entries that point at a custom endpoint."""
     try:
         from hermes_cli.config import load_config_readonly
-        a = (load_config_readonly().get("model_aliases") or {}).get(alias)
+        return router.local_choices(load_config_readonly().get("model_aliases"))
     except Exception:
-        return None
-    if not isinstance(a, dict) or not a.get("model") or not a.get("base_url"):
+        return {}
+
+
+def _local_route() -> dict | None:
+    """Route for the local model from Hermes model_aliases[<local_alias>], or None when not configured."""
+    a = _local_aliases().get(_local_alias())
+    if not a:
         return None
     return {**{k: a[k] for k in ("model", "base_url", "api_key") if a.get(k)},
             "provider": a.get("provider") or "custom"}
+
+
+def _local_text(a: dict) -> str:
+    slug = router.aa_slug(str(a["model"]), "max")  # same score row Jev sees for the local option
+    bench = router.bench_text(_aa(block=False).get(slug), _extra().get(slug))
+    return f"{Path(str(a['model'])).name} · {a['base_url']} | {bench}"
 
 
 def _llama_root(base_url: str | None) -> str:
@@ -745,19 +755,32 @@ def _ok(**data) -> str:
     return json.dumps(data, ensure_ascii=False)
 
 
+def _save_selection(cands: list, local_alias) -> list:
+    """Validate and store the allowed cloud list; local_alias None = leave unchanged, "" = local off. Returns errors."""
+    errors = router.validate(cands, _available())
+    if local_alias and local_alias not in _local_aliases():
+        errors.append(f"local_alias '{local_alias}' is not a model_aliases entry with model and base_url; "
+                      f"available: {sorted(_local_aliases())}")
+    if not errors:
+        router.save(_config_path(), cands)
+        if local_alias is not None:
+            _set("local_alias", local_alias)
+    return errors
+
+
 def _models(args: dict, **_) -> str:
     action = args.get("action")
     if action == "available":
-        return _ok(available=_available())
+        return _ok(available=_available(), local={a: _local_text(v) for a, v in _local_aliases().items()},
+                   local_alias=_local_alias())
     if action == "show":
-        return _ok(path=str(_config_path()), candidates=router.load(_config_path()))
+        return _ok(path=str(_config_path()), candidates=router.load(_config_path()), local_alias=_local_alias())
     if action == "save":
         cands = [{"provider": c.get("provider"), "model": c.get("model")} for c in args.get("candidates") or []]
-        errors = router.validate(cands, _available())
+        errors = _save_selection(cands, args.get("local_alias"))
         if errors:
             return _ok(error="not saved", details=errors)
-        router.save(_config_path(), cands)
-        return _ok(saved=len(cands), path=str(_config_path()))
+        return _ok(saved=len(cands), path=str(_config_path()), local_alias=_local_alias())
     if action == "status":
         return _ok(**_aa_status(_aa()))
     if action == "options":  # what Jev sees for subagent picks (for reports and checks)
@@ -769,16 +792,14 @@ def _models(args: dict, **_) -> str:
         return _ok(options=router.options(cands, aa, usage, effort, _extra()), effort=effort,
                    notes=[] if aa else [_aa_status(aa)["help"]])
     if action == "widget":
-        avail, saved, effort = _available(), router.load(_config_path()), _effort()
-        if saved:  # picker is first-setup only; afterwards the AA refresh job updates the list
-            return _ok(error="allowed models already saved; the picker is shown only at first setup",
-                       candidates=saved)
+        avail, saved, effort = _available(), router.load(_config_path()), _effort()  # saved = preselected checkboxes
         aa, usage, extra = _aa(), _usage(avail), _extra()
         facts = {"effort": effort, "aa_help": _aa_status(aa)["help"],
                  "bench": {router.key({"provider": p, "model": m}):
                            router.bench_text(aa.get(router.aa_slug(m, effort)), extra.get(router.aa_slug(m, effort)))
                            for p, ms in avail.items() for m in ms},
-                 "quota": {p: router.quota_text(usage.get(p)) for p in avail}}
+                 "quota": {p: router.quota_text(usage.get(p)) for p in avail},
+                 "local": {a: _local_text(v) for a, v in _local_aliases().items()}, "local_alias": _local_alias()}
         out = _home() / "setup.html"
         tpl = (Path(__file__).parent / "widget.html").read_text(encoding="utf-8")
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -791,14 +812,19 @@ MODELS_SCHEMA = {
     "name": "jev_router_models",
     "description": ("jev-router allowed models. action=status reports whether AA_API_KEY is set and AA data loads "
                     "(never the key) with a Korean help text. action=options shows the facts Jev sees per allowed "
-                    "model (AA scores, price, quota). action=widget (first setup only: refused once a list is saved) "
-                    "writes a checkbox picker (desktop) and returns a ::preview line to put alone on its own line; its "
-                    "Save button sends 'jev-router save {json}'. action=available lists models authenticated in THIS "
-                    "Hermes; action=show prints the allowed list; action=save stores the list (validated against "
-                    "available): the user's first-setup picks, later the AA refresh job's recommendations."),
+                    "model (AA scores, price, quota). action=widget writes a checkbox picker (desktop; the saved "
+                    "list is preselected, so the user can reopen it any time to edit) and returns a ::preview line "
+                    "to put alone on its own line; its Save button sends 'jev-router save {json}' (candidates plus "
+                    "local_alias). action=available lists models authenticated in THIS Hermes plus the selectable "
+                    "local models (model_aliases with a custom endpoint); action=show prints the allowed list and "
+                    "the local alias; action=save stores the list (validated against available) and, when "
+                    "local_alias is given, the local model (empty = off): the user's picks, later the AA refresh "
+                    "job's recommendations."),
     "parameters": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["status", "options", "widget", "available", "show", "save"]},
         "message": {"type": "string", "description": "widget only: status text shown at the top (e.g. save result)."},
+        "local_alias": {"type": "string", "description": "save only: model_aliases name of the local model for "
+                                                         "subagents; omit = unchanged, empty = off."},
         "candidates": {"type": "array", "items": {"type": "object", "properties": {
             "provider": {"type": "string"}, "model": {"type": "string"}}, "required": ["provider", "model"]}}},
         "required": ["action"]},
@@ -864,7 +890,61 @@ def _setup(session_key: str) -> str:
                       "현재 메시지만 보내려면 /jev context off."])
 
 
-def jev_command(raw_args: str = "", session_id: str = "", session_key: str = "") -> str:
+def _pick_models() -> str:
+    """/jev model: the picker as a clarify loop (provider -> toggle models, local model, save). Runs inside the
+    command, so it needs no agent turn and works on every surface that can ask; with none it changes nothing."""
+    raw = getattr(_ctx, "ask_choice", None)
+
+    def ask(question, choices):  # logged: shows whether the surface shows the card or answers None at once
+        if raw is None:
+            logger.warning("/jev model: ctx.ask_choice missing (Hermes too old)")
+            return None
+        t = time.monotonic()
+        picked = raw(question, choices)
+        logger.info("/jev model: ask %r -> %s (%.1fs)", question[:30], picked, time.monotonic() - t)
+        return picked
+    avail, locals_, alias = _available(), _local_aliases(), _local_alias()
+    ok = {f"{p}/{m}" for p, ms in avail.items() for m in ms}
+    saved = {router.key(c) for c in router.load(_config_path())}
+    chosen = saved & ok  # a saved model that is no longer authenticated cannot be kept
+    while True:
+        menu = [{"value": p, "label": p, "description": f"{sum(f'{p}/{m}' in chosen for m in ms)}/{len(ms)}개 허용"}
+                for p, ms in avail.items()]
+        if locals_:
+            menu.append({"value": "__local__", "label": "로컬 모델", "description": alias or "사용 안 함"})
+        menu += [{"value": "__save__", "label": "저장", "description": f"허용 {len(chosen)}개"},
+                 {"value": "__cancel__", "label": "취소"}]
+        pick = ask("jev-router 허용 모델: 프로바이더를 고르세요", menu)
+        if pick in (None, "__cancel__"):
+            return "변경하지 않았습니다. 선택 창을 쓸 수 없는 화면이면 " + PICK_IN_CHAT
+        if pick == "__save__":
+            break
+        if pick == "__local__":
+            sel = ask("로컬 모델(서브 에이전트 전용, 1개)",
+                      [{"value": "__off__", "label": "사용 안 함"}] +
+                      [{"value": a, "label": ("✓ " if a == alias else "") + a, "description": _local_text(v)}
+                       for a, v in locals_.items()])
+            alias = alias if sel is None else "" if sel == "__off__" else sel
+            continue
+        while True:  # picking a model flips it; 뒤로 returns to the providers
+            sel = ask(f"{pick}: 모델을 고르면 허용/해제가 바뀝니다 (허용 {len(chosen)}개)",
+                      [{"value": m, "label": ("✓ " if f"{pick}/{m}" in chosen else "  ") + m} for m in avail[pick]] +
+                      [{"value": "__back__", "label": "← 뒤로"}])
+            if sel in (None, "__back__"):
+                break
+            chosen ^= {f"{pick}/{sel}"}
+    cands = [dict(zip(("provider", "model"), k.split("/", 1))) for k in sorted(chosen)]
+    errors = _save_selection(cands, alias if alias != _local_alias() else None)
+    if errors:
+        return "저장하지 않았습니다: " + "; ".join(errors)
+    dropped = f" · 인증 안 된 {len(saved - ok)}개는 제외" if saved - ok else ""
+    return f"저장됨: 허용 {len(cands)}개 · 로컬 {alias or '사용 안 함'}{dropped}"
+
+
+PICK_IN_CHAT = "채팅에 \"Jev 허용 모델 다시 고르기\"라고 입력하세요(체크박스 선택 창을 띄웁니다)."
+
+
+def jev_command(raw_args: str = "", session_id: str = "", session_key: str = "", platform: str = "") -> str:
     parts = (raw_args or "").strip().split(None, 1)
     sub = parts[0].lower() if parts else ""
     arg = parts[1].strip().lower() if len(parts) > 1 else ""
@@ -872,6 +952,9 @@ def jev_command(raw_args: str = "", session_id: str = "", session_key: str = "")
         return _setup(session_key)
     if sub == "doctor":
         return _doctor()
+    if sub == "model":
+        # "local" = a gateway-hosted local session (Desktop): it never renders a command's clarify, so don't ask
+        return PICK_IN_CHAT if platform == "local" else _pick_models()
     if sub in ("on", "off"):
         _set("enabled", sub == "on")
         return f"메인 대화 라우팅 {'켜짐' if sub == 'on' else '꺼짐'}. (하위 에이전트는 delegation.backend 설정을 따릅니다.)"
@@ -889,7 +972,7 @@ def jev_command(raw_args: str = "", session_id: str = "", session_key: str = "")
             return "사용법: /jev report [24h|7d|30d|all]"
         return rep.report(_home().parent, window)
     if sub not in ("", "status"):
-        return "사용법: /jev [status|setup|doctor|on|off|quiet|context on|off|report 24h|7d|30d|all]"
+        return "사용법: /jev [status|setup|model|doctor|on|off|quiet|context on|off|report 24h|7d|30d|all]"
     t = (_session.get(session_id) or {}).get("last")
     last = ""
     if t:
@@ -915,6 +998,6 @@ def register(ctx):
     ctx.register_hook("subagent_stop", on_subagent_stop)
     ctx.register_delegation_provider(_make_backend())
     ctx.register_command("jev", jev_command, description="Jev 모델 라우터 (메인 대화 + 하위 에이전트)",
-                         args_hint="[status|setup|doctor|on|off|quiet|context|report]")
+                         args_hint="[status|setup|model|doctor|on|off|quiet|context|report]")
     ctx.register_skill("jev-model-router", root / "skills" / "jev-model-router" / "SKILL.md",
                        description="Use when setting up Jev routing or delegating subagents. Jev routes.")

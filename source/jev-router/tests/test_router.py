@@ -26,6 +26,9 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(router.aa_slug("anthropic/claude-opus-5.5", "max"), "claude-opus-5-5")
         self.assertEqual(router.aa_slug("gpt-6-sol-900k", "xhigh"), "gpt-6-sol-xhigh")
         self.assertEqual(router.aa_slug("claude-haiku-5-5", "weird"), "claude-haiku-5-5-medium")
+        self.assertEqual(router.aa_slug("/m/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", "max"),
+                         "qwen4-35b-a3b")
+        self.assertEqual(router.aa_slug("GLM-5-Flash-UD-Q8_K_XL.gguf", "max"), "glm-5-flash")
 
     def test_options_lines(self):
         cands = [{"provider": "anthropic", "model": "claude-opus-5-5"}, {"provider": "openai-codex", "model": "gpt-6.1-sol"},
