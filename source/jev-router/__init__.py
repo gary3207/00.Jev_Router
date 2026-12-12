@@ -755,17 +755,45 @@ def _ok(**data) -> str:
     return json.dumps(data, ensure_ascii=False)
 
 
-def _save_selection(cands: list, local_alias) -> list:
-    """Validate and store the allowed cloud list; local_alias None = leave unchanged, "" = local off. Returns errors."""
+def _aa_missing(models: list, aa: dict, effort: str) -> list:
+    """Models with no AA row at this effort nor the base (max) slug: the rows router.strength reads."""
+    return [m for m in models if not any(s in aa for s in (router.aa_slug(m, effort), router.aa_slug(m, "max")))]
+
+
+def _refresh_aa_for(models: list) -> str:
+    """Newly picked models missing from the AA cache: refetch it now, ignoring the 24h TTL. Returns a Korean note."""
+    path, effort = _home() / "aa-cache.json", _effort()
+    missing = _aa_missing(models, {r["slug"]: r for r in _read_json(path) or []}, effort)
+    if not missing:
+        return ""
+    try:
+        rows = _fetch_aa()
+    except Exception as exc:  # the save itself stands; routing just lacks scores for these until the next refresh
+        return f"AA 점수 갱신 실패({exc}): {', '.join(missing)}"
+    _write_json(path, rows)
+    still = _aa_missing(missing, {r["slug"]: r for r in rows}, effort)
+    note = f"AA 점수 갱신: 새 모델 {len(missing) - len(still)}/{len(missing)}개 점수 확보"
+    return note + (f" · AA에 아직 없음: {', '.join(still)}" if still else "")
+
+
+def _save_selection(cands: list, local_alias) -> tuple:
+    """Validate and store the allowed cloud list; local_alias None = leave unchanged, "" = local off.
+    Returns (errors, note); note reports the AA refresh for models that were not picked before."""
     errors = router.validate(cands, _available())
-    if local_alias and local_alias not in _local_aliases():
+    locals_ = _local_aliases()
+    if local_alias and local_alias not in locals_:
         errors.append(f"local_alias '{local_alias}' is not a model_aliases entry with model and base_url; "
-                      f"available: {sorted(_local_aliases())}")
-    if not errors:
-        router.save(_config_path(), cands)
-        if local_alias is not None:
-            _set("local_alias", local_alias)
-    return errors
+                      f"available: {sorted(locals_)}")
+    if errors:
+        return errors, ""
+    before = {router.key(c) for c in router.load(_config_path())}
+    new = [c["model"] for c in cands if router.key(c) not in before]
+    if local_alias and local_alias != _local_alias():
+        new.append(str(locals_[local_alias]["model"]))
+    router.save(_config_path(), cands)
+    if local_alias is not None:
+        _set("local_alias", local_alias)
+    return [], _refresh_aa_for(new)
 
 
 def _models(args: dict, **_) -> str:
@@ -777,10 +805,10 @@ def _models(args: dict, **_) -> str:
         return _ok(path=str(_config_path()), candidates=router.load(_config_path()), local_alias=_local_alias())
     if action == "save":
         cands = [{"provider": c.get("provider"), "model": c.get("model")} for c in args.get("candidates") or []]
-        errors = _save_selection(cands, args.get("local_alias"))
+        errors, note = _save_selection(cands, args.get("local_alias"))
         if errors:
             return _ok(error="not saved", details=errors)
-        return _ok(saved=len(cands), path=str(_config_path()), local_alias=_local_alias())
+        return _ok(saved=len(cands), path=str(_config_path()), local_alias=_local_alias(), **({"aa": note} if note else {}))
     if action == "status":
         return _ok(**_aa_status(_aa()))
     if action == "options":  # what Jev sees for subagent picks (for reports and checks)
@@ -934,11 +962,11 @@ def _pick_models() -> str:
                 break
             chosen ^= {f"{pick}/{sel}"}
     cands = [dict(zip(("provider", "model"), k.split("/", 1))) for k in sorted(chosen)]
-    errors = _save_selection(cands, alias if alias != _local_alias() else None)
+    errors, note = _save_selection(cands, alias if alias != _local_alias() else None)
     if errors:
         return "저장하지 않았습니다: " + "; ".join(errors)
     dropped = f" · 인증 안 된 {len(saved - ok)}개는 제외" if saved - ok else ""
-    return f"저장됨: 허용 {len(cands)}개 · 로컬 {alias or '사용 안 함'}{dropped}"
+    return f"저장됨: 허용 {len(cands)}개 · 로컬 {alias or '사용 안 함'}{dropped}" + (f"\n{note}" if note else "")
 
 
 PICK_IN_CHAT = "채팅에 \"Jev 허용 모델 다시 고르기\"라고 입력하세요(체크박스 선택 창을 띄웁니다)."

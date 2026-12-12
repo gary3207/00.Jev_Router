@@ -1,5 +1,5 @@
 name: jev-router
-version: 0.11.0
+version: 0.12.0
 description: Jev picks the model and effort for every main-session turn (any allowed provider) and every subagent task (any allowed provider) from user-allowed models, using Artificial Analysis benchmarks and live subscription quota. Fails open.
 author: gary3207
 license: MIT

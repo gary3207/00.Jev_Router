@@ -665,6 +665,31 @@ class PickModelsTest(Base):
                                         "candidates": [{"provider": "anthropic", "model": "claude-opus-5-5"}]}))
         self.assertEqual((ok["saved"], ok["local_alias"]), (1, ""))
 
+    def test_save_refreshes_aa_only_for_new_unscored_models(self):
+        calls = []
+        qwen = {"slug": plugin.router.aa_slug(self.ALIAS["model"], "max"), "evaluations": {}}
+        orig = plugin._fetch_aa
+        plugin._fetch_aa = lambda: calls.append(1) or AA + [qwen]
+        try:
+            # opus is new but already cached; the local qwen4 is new and missing -> one refetch
+            out = json.loads(plugin._models({"action": "save", "local_alias": "local-qwen4", "candidates": [
+                {"provider": "anthropic", "model": "claude-opus-5-5"}]}))
+            self.assertEqual(len(calls), 1)
+            self.assertIn("1/1", out["aa"])
+            cache = json.loads((plugin._home() / "aa-cache.json").read_text())
+            self.assertIn(qwen["slug"], {r["slug"] for r in cache})
+            plugin._ctx = Ctx(local_alias="local-qwen4")
+            again = json.loads(plugin._models({"action": "save", "candidates": [  # nothing new -> no fetch
+                {"provider": "anthropic", "model": "claude-opus-5-5"}]}))
+            self.assertEqual((len(calls), "aa" in again), (1, False))
+            plugin._fetch_aa = lambda: (_ for _ in ()).throw(RuntimeError("net down"))
+            bad = json.loads(plugin._models({"action": "save", "candidates": [  # unknown to AA, fetch fails
+                {"provider": "nous", "model": "x"}, {"provider": "anthropic", "model": "claude-opus-5-5"}]}))
+            self.assertEqual(bad["saved"], 2)  # the save stands
+            self.assertIn("갱신 실패(net down): x", bad["aa"])
+        finally:
+            plugin._fetch_aa = orig
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.11.0
+version: 0.12.0
 author: gary3207
 license: MIT
 ---
@@ -32,7 +32,7 @@ benchmark scores, price and live subscription quota. It works in two places, wit
    models they allow and press 저장. Scores and quota are shown for reference only; there are no tiers.
 3. When a hidden user turn arrives that starts with `jev-router save `, parse the JSON after it and call
    `jev_router_models action=save` with its `candidates` and, when present, its `local_alias` (a model_aliases name; empty = local off). Answer in one line (for example "저장됨: 5개" or the error
-   details).
+   details), plus the result's `aa` note when present (AA scores refetched for newly picked models).
 4. **Fallback (no widget surface: messaging, CLI):** call `action=available`, then let the USER check models with
    `clarify` multi_select. Ask one question per provider, with at most 4 models per question and 5 questions per
    call. Then call `action=save`.
