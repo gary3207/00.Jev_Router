@@ -1,0 +1,31 @@
+<style>
+  .jr { color: var(--foreground); font-size: 13px; }
+  .jr h3 { margin: 0 0 6px; }
+  .jr p, .jr small { color: var(--muted-foreground); }
+  .jr label { display: block; padding: 6px 0; }
+  .jr small { display: block; margin-left: 23px; overflow-wrap: anywhere; }
+  .jr button { margin-top: 8px; padding: 6px 14px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent); color: var(--card); cursor: pointer; }
+</style>
+<div class="jr">
+  <h3>Jev 라우팅 제외 프로젝트</h3>
+  <p>제외할 프로젝트를 선택하세요. 메인 대화와 하위 에이전트에 Jev를 사용하지 않습니다.</p>
+  <div id="list"></div>
+  <button id="save">저장</button>
+</div>
+<script>
+(() => {
+  const DATA = __DATA__, chosen = new Set(DATA.saved), list = document.getElementById("list");
+  if (!DATA.facts.projects.length) list.textContent = "등록된 프로젝트가 없습니다.";
+  for (const p of DATA.facts.projects) {
+    const label = document.createElement("label"), cb = document.createElement("input"), detail = document.createElement("small");
+    cb.type = "checkbox"; cb.checked = chosen.has(p.id);
+    cb.addEventListener("change", () => cb.checked ? chosen.add(p.id) : chosen.delete(p.id));
+    detail.textContent = p.primary_path || p.slug;
+    label.append(cb, " ", document.createTextNode(p.name), detail); list.append(label);
+  }
+  document.getElementById("save").addEventListener("click", e => {
+    e.target.disabled = true; e.target.textContent = "저장 요청 중…";
+    window.hermes.send("jev-router projects save " + JSON.stringify([...chosen]));
+  });
+})();
+</script>

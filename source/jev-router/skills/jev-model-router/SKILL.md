@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.12.0
+version: 0.13.0
 author: gary3207
 license: MIT
 ---
@@ -39,6 +39,10 @@ benchmark scores, price and live subscription quota. It works in two places, wit
 5. Tell the user to put `TYPESAFE_API_KEY=<key>` (console.typesafe.ai/keys) in the same `.env` themselves, then run
    `/jev setup` (tests Jev, turns main-turn routing on, sets `delegation.backend: jev`) and `/jev doctor`.
    Slash commands are the user's to type; you cannot run them.
+
+## Excluding projects
+
+When the user asks to select projects excluded from Jev, call `jev_router_models action=projects_widget` and display its `show` line alone. When a hidden turn starts `jev-router projects save `, parse the JSON array after it and call `jev_router_models action=projects_save` with `projects` set to that array, then report the result. Reopening the widget shows the saved selection. Only registered, active Hermes projects are selectable. Excluded projects skip Jev on main turns and use the configured default delegation route for subagents. Selection is per profile.
 
 ## Updating the list after first setup
 

@@ -50,6 +50,43 @@ def _config_path() -> Path:
     return _home() / "candidates.json"
 
 
+def _projects() -> list:
+    from hermes_cli.projects_db import connect_closing, list_projects
+    with connect_closing() as conn:
+        return [p.to_dict() for p in sorted(list_projects(conn), key=lambda p: p.name.casefold())]
+
+
+def _project_excluded(session_id: str = "") -> bool:
+    excluded = _read_json(_home() / "excluded-projects.json") or []
+    if not excluded:
+        return False
+    try:
+        if not session_id:
+            from gateway.session_context import bound_session_env
+            session_id = bound_session_env("HERMES_SESSION_ID")
+        if not session_id:
+            logger.warning("jev-router: cannot identify session for project exclusion; routing skipped")
+            return True
+        from persistence_assembly import open_persistence_reader
+        from persistence.core.identity import SessionId
+        from hermes_cli.projects_db import connect_closing, get_project, project_for_path
+        with open_persistence_reader(_home().parent, record_init_error=False) as reader:
+            session = reader.sessions.get(SessionId(session_id))
+        if not session:
+            logger.warning("jev-router: session not found for project exclusion; routing skipped")
+            return True
+        if session.project_id == "":
+            return False
+        with connect_closing() as conn:
+            project = get_project(conn, session.project_id) if session.project_id else None
+            if not project or project.archived:
+                project = project_for_path(conn, session.cwd or "")
+        return bool(project and project.id in excluded)
+    except Exception:
+        logger.warning("jev-router: project exclusion lookup failed; routing skipped", exc_info=True)
+        return True
+
+
 # ── settings (plugins.entries.jev-router.settings.*) ───────────────────────────
 
 def _cfg(key: str, default=None):
@@ -226,6 +263,8 @@ def on_pre_llm_call(**kw):
             str(kw.get("platform") or "") in ("cron", "subagent"):
         return None  # subagents are routed by the delegation backend; cron/kanban keep their model
     session_id, turn_id = str(kw.get("session_id") or ""), str(kw.get("turn_id") or "")
+    if _project_excluded(session_id):
+        return None
     text = _user_text(kw.get("user_message")).strip()
     if not text or text.startswith("/") or not session_id or not turn_id:
         return None
@@ -518,6 +557,8 @@ def _make_backend():
 
         def route_task(self, task, config):
             default = {k: v for k, v in dict(config).items() if k != "service_tier"}
+            if _project_excluded():
+                return default
             cands = {router.key(c): c for c in router.load(_config_path())}
             local = _local_route()
             if local:
@@ -798,6 +839,23 @@ def _save_selection(cands: list, local_alias) -> tuple:
 
 def _models(args: dict, **_) -> str:
     action = args.get("action")
+    if action in ("projects_show", "projects_widget", "projects_save"):
+        projects = _projects()
+        path = _home() / "excluded-projects.json"
+        excluded = _read_json(path) or []
+        if action == "projects_show":
+            return _ok(projects=projects, excluded=excluded)
+        if action == "projects_save":
+            selected = args.get("projects")
+            if not isinstance(selected, list) or any(not isinstance(p, str) for p in selected) or not set(selected) <= ({p["id"] for p in projects} | set(excluded)):
+                return _ok(error="invalid project selection; nothing saved")
+            _write_json(path, list(dict.fromkeys(selected)))
+            return _ok(saved=len(set(selected)))
+        out = _home() / "projects.html"
+        tpl = (Path(__file__).parent / "projects-widget.html").read_text(encoding="utf-8")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(router.render_widget(tpl, {}, excluded, facts={"projects": projects}), encoding="utf-8")
+        return _ok(path=str(out), show=f'::preview{{file="{out.as_posix()}"}}')
     if action == "available":
         return _ok(available=_available(), local={a: _local_text(v) for a, v in _local_aliases().items()},
                    local_alias=_local_alias())
@@ -847,9 +905,11 @@ MODELS_SCHEMA = {
                     "local models (model_aliases with a custom endpoint); action=show prints the allowed list and "
                     "the local alias; action=save stores the list (validated against available) and, when "
                     "local_alias is given, the local model (empty = off): the user's picks, later the AA refresh "
-                    "job's recommendations."),
+                    "job's recommendations. action=projects_widget opens the excluded projects picker; "
+                    "projects_show lists projects and exclusions; projects_save saves the projects array."),
     "parameters": {"type": "object", "properties": {
-        "action": {"type": "string", "enum": ["status", "options", "widget", "available", "show", "save"]},
+        "action": {"type": "string", "enum": ["status", "options", "widget", "available", "show", "save", "projects_widget", "projects_show", "projects_save"]},
+        "projects": {"type": "array", "items": {"type": "string"}, "description": "projects_save: excluded project IDs (empty removes all exclusions)."},
         "message": {"type": "string", "description": "widget only: status text shown at the top (e.g. save result)."},
         "local_alias": {"type": "string", "description": "save only: model_aliases name of the local model for "
                                                          "subagents; omit = unchanged, empty = off."},

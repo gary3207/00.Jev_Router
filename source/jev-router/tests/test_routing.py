@@ -90,6 +90,58 @@ class Base(unittest.TestCase):
         plugin.router.save(plugin._config_path(), [dict(zip(("provider", "model"), k.split("/", 1))) for k in keys])
 
 
+class ProjectExclusionTest(Base):
+    def test_project_selection_saved_and_validated(self):
+        with patch.object(plugin, "_projects", return_value=[{"id": "p1", "name": "one"}], create=True):
+            result = json.loads(plugin._models({"action": "projects_save", "projects": ["p1"]}))
+            self.assertEqual(result["saved"], 1)
+            self.assertEqual(json.loads(plugin._models({"action": "projects_show"}))["excluded"], ["p1"])
+            self.assertIn("error", json.loads(plugin._models({"action": "projects_save", "projects": ["unknown"]})))
+            self.assertEqual(json.loads(plugin._models({"action": "projects_show"}))["excluded"], ["p1"])
+
+    def test_project_identity_uses_session_membership_and_folder_fallback(self):
+        from contextlib import nullcontext
+        projects = {"p1": types.SimpleNamespace(id="p1", archived=False),
+                    "p2": types.SimpleNamespace(id="p2", archived=False)}
+        session = types.SimpleNamespace(project_id="p1", cwd="/other")
+        reader = types.SimpleNamespace(sessions=types.SimpleNamespace(get=lambda _: session))
+        db = types.SimpleNamespace(connect_closing=lambda: nullcontext(None), get_project=lambda _, p: projects.get(p),
+                                   project_for_path=lambda _, cwd: projects["p2"] if cwd == "/other" else None)
+        modules = {"persistence_assembly": types.SimpleNamespace(open_persistence_reader=lambda *a, **k: nullcontext(reader)),
+                   "persistence.core.identity": types.SimpleNamespace(SessionId=lambda s: s),
+                   "hermes_cli.projects_db": db}
+        plugin._write_json(HOME / "jev-router" / "excluded-projects.json", ["p1"])
+        with patch.dict(sys.modules, modules):
+            self.assertTrue(plugin._project_excluded("s1"))
+            session.project_id = None
+            self.assertFalse(plugin._project_excluded("s1"))
+            plugin._write_json(HOME / "jev-router" / "excluded-projects.json", ["p2"])
+            self.assertTrue(plugin._project_excluded("s1"))
+            session.project_id = ""
+            self.assertFalse(plugin._project_excluded("s1"))
+
+    def test_missing_session_is_safely_skipped_when_exclusions_exist(self):
+        plugin._write_json(HOME / "jev-router" / "excluded-projects.json", ["p1"])
+        with patch.dict(sys.modules, {"gateway.session_context": types.SimpleNamespace(bound_session_env=lambda _: "")}):
+            self.assertTrue(plugin._project_excluded())
+
+    def test_widget_includes_projects_and_saved_selection(self):
+        with patch.object(plugin, "_projects", return_value=[{"id": "p1", "name": "one"}]):
+            plugin._write_json(HOME / "jev-router" / "excluded-projects.json", ["p1"])
+            result = json.loads(plugin._models({"action": "projects_widget"}))
+            html = Path(result["path"]).read_text()
+            self.assertIn('"name": "one"', html)
+            self.assertIn('"saved": ["p1"]', html)
+
+    def test_excluded_project_skips_main_and_delegation_routing(self):
+        with patch.object(plugin, "_project_excluded", return_value=True, create=True):
+            plugin.on_pre_llm_call(session_id="excluded", turn_id="excluded-turn", user_message="hello")
+            self.assertNotIn("excluded-turn", plugin._turn)
+            route = plugin._make_backend().route_task({"goal": "work"}, {"model": "default-model"})
+            self.assertEqual(route["model"], "default-model")
+            self.assertEqual(self.asked, [])
+
+
 class JevTransportTest(unittest.TestCase):
     def test_key_sent_as_bearer_and_errors_sanitized(self):
         seen = {}
