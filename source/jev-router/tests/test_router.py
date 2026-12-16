@@ -21,6 +21,12 @@ USAGE = {"anthropic": {"windows": [{"label": "Current session", "used_percent": 
 
 
 class RouterTest(unittest.TestCase):
+    def test_has_test_command(self):
+        for text in ("Test command: pytest -q", "goal\n테스트 명령: python3 -m unittest", "x. test command:make t"):
+            self.assertTrue(router.has_test_command(text), text)
+        for text in ("", None, "write tests", "Test command:", "test command:   \n", "Test command:\nno tests exist"):
+            self.assertFalse(router.has_test_command(text), text)
+
     def test_aa_slug(self):
         self.assertEqual(router.aa_slug("gpt-6.1-sol", "medium"), "gpt-6-1-sol-medium")
         self.assertEqual(router.aa_slug("anthropic/claude-opus-5.5", "max"), "claude-opus-5-5")

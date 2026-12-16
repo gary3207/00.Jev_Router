@@ -1,4 +1,6 @@
-# 수동 모델 선택 태그 가이드 (jev-router 0.14.0)
+# 수동 모델 선택 태그 가이드 (jev-router 0.15.0)
+
+> English: [MANUAL-MODEL-TAGS.en.md](MANUAL-MODEL-TAGS.en.md)
 
 Jev가 고르는 모델 대신 내가 고른 모델로 작업하고 싶을 때 `#` 태그를 씁니다.
 태그가 없으면 기존처럼 Jev가 고릅니다.
@@ -68,13 +70,12 @@ Jev가 고르는 모델 대신 내가 고른 모델로 작업하고 싶을 때 `
 
 ## 6. 점검 방법
 
-플러그인 변경 후에는 gateway를 재시작해야 합니다(`hermes gateway restart`). 재시작하지 않으면 예전 코드가 계속 돕니다.
-데스크톱 앱 대화는 gateway가 아니라 앱의 런타임 프로세스 하나에서 돌고, 새 대화도 같은 프로세스를 씁니다. 그래서 데스크톱에서는 앱을 완전히 종료한 뒤 다시 켜야 적용됩니다. 프로세스 시작 시각이 배포 시각보다 늦은지 확인하세요(`ps -o lstart -p <대화 터미널의 $PPID>`). 태그가 무시되면 `~/.hermes/jev-router/usage.jsonl`에 `"manual"` 줄이 생기지 않습니다.
+플러그인 변경 후에는 그 대화를 처리하는 프로세스를 재시작해야 합니다. 현재 Mac 환경에서는 Desktop 대화와 `hermes chat -q`가 gateway를 거치므로 Mac 터미널에서 `hermes gateway restart`를 실행하거나 앱을 다시 켭니다. 재시작하지 않으면 예전 코드가 계속 돕니다. Desktop 대화 안에서 gateway를 재시작하면 현재 턴이 끊길 수 있습니다. 태그가 무시되면 `~/.hermes/jev-router/usage.jsonl`에 `"manual"` 줄이 생기지 않습니다.
 
 1. 단위 테스트:
    ```
    cd source/jev-router
-   python3 tests/test_routing.py && python3 tests/test_router.py && python3 tests/test_status.py
+   python3 -m unittest discover -s tests
    ```
 2. 메인 태그: 새 세션에서 `#gpt-6-sol 한 줄로 답해줘`를 보내고, 응답 머리글에 `수동 #gpt-6-sol`이 있는지 확인합니다.
 3. 서브 태그(클라우드): 위임 한 건에 `#sub:claude-haiku-5-5`를 넣고, 라벨이 `수동 선택 #sub:claude-haiku-5-5`인지 확인합니다.

@@ -513,7 +513,7 @@ class LocalTest(Base):
         super().tearDown()
         CONFIG.pop("model_aliases", None)
 
-    def route(self, tier=None, goal="write tests", context=None, default=None):
+    def route(self, tier=None, goal="write tests", context="Test command: t", default=None):
         task = {"goal": goal, "context": context, **({"jev_tier": tier} if tier else {})}
         return plugin._make_backend().route_task(task, default or {"model": ""})
 
@@ -628,6 +628,35 @@ class LocalTest(Base):
         self.assertTrue(plugin._lease_active())
         plugin.on_subagent_stop(child_session_id="c1")
         self.assertFalse(plugin._lease_active())
+
+    def test_auto_local_needs_a_test_command(self):
+        self.quota(anthropic=90, openai_codex=95)
+        self.reply = answers({self.LOCAL: 0.9, "openai-codex/gpt-6-sol": 0.1})
+        for tier in ("L", None):
+            r = self.route(tier, context="no verification given")
+            self.assertEqual(r["provider"], "openai-codex")
+            self.assertIn("로컬 불가(테스트 명령 없음)", r["label"])
+        self.assertTrue(all(self.LOCAL not in a[1]["model"]["criteria"] for a in self.asked))
+        self.assertFalse(plugin._lease_active())
+
+    def test_local_done_records_status_and_written_files(self):
+        self.route("L")
+        plugin.on_subagent_start(child_goal="write tests", child_session_id="c9")
+        hist = [{"tool_name": "write_file", "tool_input": {"targets": {"path": "a.py"}}},
+                {"tool_name": "patch", "tool_input": {"targets": {"path": "b.py"}}},
+                {"tool_name": "terminal", "tool_input": {"targets": {}}}]
+        plugin.on_subagent_stop(child_session_id="c9", child_status="completed", duration_ms=61500,
+                                tool_call_history=hist)
+        row = [json.loads(l) for l in (HOME / "jev-router" / "usage.jsonl").read_text().splitlines()][-1]
+        self.assertEqual((row["kind"], row["status"], row["secs"], row["files"]),
+                         ("local_done", "completed", 62, ["a.py", "b.py"]))
+        self.assertEqual(rep.summarize([row])["local_done"], {"completed": 1})
+
+    def test_local_note_setting_reaches_jev_option(self):
+        plugin._ctx = Ctx(local_alias="local-flash", local_media_lock=str(self.lock), local_note="own test 27/27")
+        self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
+        self.route()
+        self.assertTrue(self.asked[0][1]["model"]["criteria"][self.LOCAL].endswith("| own test 27/27"))
 
     def test_tier_f_never_local_even_when_quota_low(self):
         self.quota(anthropic=90, openai_codex=95)

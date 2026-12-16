@@ -1,5 +1,7 @@
 # 00.Jev_Router
 
+> English: [README.en.md](README.en.md)
+
 TypeSafe **Jev**가 **사용자가 허용한 모델** 중에서 모델과 reasoning effort를 고릅니다. 대상은 두 가지입니다.
 
 | 대상 | 방식 | 모델 범위 |
@@ -82,10 +84,21 @@ delegation:
 ```
 
 - **전제 조건**: 로컬 위임은 `delegation.backend: jev`일 때만 동작합니다. `default`이면 Hermes가 Jev를 호출하지 않으므로 `local_alias`를 저장해도 로컬로 가지 않습니다. 확인: `hermes config get delegation.backend`.
+- **역할 분담**: 메인 대화(상위 모델)가 설계하고 검수하며, 로컬 모델은 설계가 끝난 구현만 맡습니다. `L` 작업의 `context`에는 작업 카드를 적습니다.
+  ```text
+  Files you may change: <경로>            (나머지는 읽기 전용)
+  Interface: <시그니처·CLI·데이터 형식>
+  Rules: 새 의존성 금지, 기존 동작·오류 처리 유지, 무관한 수정 금지
+  Test command: <명령>                    (상위 모델이 먼저 쓴 테스트 또는 기존 테스트)
+  ```
 - **등급 `jev_tier`**: `L`은 로컬 우선, `F`는 로컬을 제외합니다. `A` 또는 미지정이면 Jev가 판단합니다. 모든 구독 잔량이 20% 미만이면 `F`를 제외하고 로컬을 우선합니다.
+- **테스트 명령 필수 (0.15.0)**: `goal`·`context`에 `Test command: <명령>`(또는 `테스트 명령: <명령>`) 줄이 없으면 등급·잔량과 관계없이 로컬에 자동 배정하지 않습니다(라벨 `로컬 불가(테스트 명령 없음)`). 수동 `#sub:<로컬>` 태그와 프로젝트 고정은 사용자의 명시적 선택이라 이 규칙을 적용하지 않습니다.
+- **Jev가 보는 로컬 정보 (0.15.0)**: 로컬 선택지에는 AA 점수와 공통 안내(구독 토큰 0, 한 번에 1건, 명세가 정해진 구현에 적합)가 붙습니다. 모델별 실측치는 `local_note` 설정으로 덧붙입니다. 예: `hermes config set plugins.entries.jev-router.settings.local_note "자체 코딩 시험 하·중하·중·중상 27/27, 상 3/5 · 코드 생성 약 390 tok/s"`.
 - **한 번에 1건 (대기열 없음)**: 로컬 서버는 한 번에 한 작업만 받습니다. `local_media_lock`, 위임 임대 또는 서버 상태(llama-server `/slots`, `/slots`가 404이면 Splash `/status`)에서 사용 중·응답 없음이 확인되면 로컬을 제외합니다. 기다리지 않습니다: Jev 자동 배정은 클라우드 모델로 가고, `#sub:<로컬>`·로컬 고정은 `로컬 불가(사유)`로 거부합니다. 임대는 `subagent_stop`에서 해제되며, 시작 못 한 임대는 120초 뒤, 시작한 임대는 2시간 10분 뒤 만료됩니다.
 - **긴 입력**: 위임의 `goal`과 `context`를 설정된 로컬 서버의 `/tokenize`로 세고, `/slots`가 알려 준 빈 슬롯의 문맥 크기(Splash는 `/status`의 `maximum_context_tokens`)에서 8,192토큰을 뺀 값을 입력 예산으로 씁니다. 현재 Qwen4 Splash(`maximum_context_tokens` 1,000,000)에서는 **991,808토큰**까지입니다. 이를 넘거나 확인할 수 없으면 `L`·잔량 부족 경로에서도 로컬을 제외하고, `#sub:qwen4`로 명시했다면 이유와 함께 거부합니다. 여유분은 시스템 프롬프트·도구·출력용이며 출력 상한은 아닙니다. 위임 후 읽는 파일·도구 결과·누적 이력은 사전에 측정할 수 없습니다.
-- **검증·승격**: 라벨이 `로컬`로 시작하면 부모가 테스트를 실행하고, 실패·시간 초과(`delegation.child_timeout_seconds` 7200)·`NEEDS_INPUT`·변경 없음이면 `jev_tier: F`로 한 번만 다시 위임합니다.
+- **검증·승격 (0.15.0)**: 다음은 부모 에이전트에게 제공하는 **지침이며 자동으로 강제되지 않습니다.** 라벨이 `로컬`로 시작하면 부모가 자식의 "통과" 보고를 믿지 않고 직접 확인하도록 안내합니다. (1) 테스트 명령(가능하면 자식에게 보이지 않은 숨은 테스트 포함) 실행, (2) `git status`·`git diff --stat`으로 허용 파일만 바뀌었는지 확인, (3) diff 검토(범위 이탈, 오류 무시, 중복, 불필요한 코드). 테스트 실패면 실패 출력을 붙여 `jev_tier: L`로 1회 재시도하고, 두 번째 실패·시간 초과(`delegation.child_timeout_seconds` 7200)·`NEEDS_INPUT`·변경 없음·허용 밖 수정이면 기존 사용자 변경을 보존하면서 로컬 변경을 정리하고 `jev_tier: F`로 다시 위임하도록 안내합니다. 테스트 명령의 존재 여부만 검사하며, 실행·성공 또는 파일 범위의 강제 검사는 하지 않습니다.
+- **결과 기록 (0.15.0)**: 로컬 위임 임대가 해당 자식 세션과 연결된 경우, 종료 시 `usage.jsonl`에 `kind=local_done` 줄(자식 종료 상태, 소요 초, `write_file`·`patch`에서 관측한 대상 파일)이 남고 `/jev report`가 상태별로 셉니다. 터미널 명령으로 바꾼 파일은 빠질 수 있고 실패한 쓰기 시도도 포함될 수 있습니다. 상태는 부모의 테스트 합격 여부가 아닙니다.
+- **시범 운영 결과**: 설계가 끝난 1~3파일 작업 12건에서 첫 시도 11/12, 로컬 재시도 후 12/12, 허용 밖 수정 0건이었습니다. 자세한 내용은 [Jev_Local_Pilot_20261216.md](Jev_Local_Pilot_20261216.md)를 보세요.
 
 로컬 모델은 위임 시작 전에만 선택합니다. 실행 중 다른 모델이 실패해도 `delegation.fallback_providers`에서 로컬로 돌아가지는 않습니다. 명시한 클라우드 폴백은 유지됩니다.
 
@@ -137,7 +150,8 @@ source/jev-router/
   pins-widget.html           프로젝트별 모델 고정 화면
   skills/jev-model-router/   번들 Skill
   tests/                     단위 테스트 (provider 전환 포함)
-source/jev-router-live-check.py          실제 Hermes 런타임 점검 스크립트(임시 HERMES_HOME, Jev는 가짜 응답)
+source/pilot/                           로컬 위임 시범 운영(작업 카드·숨은 테스트·검증 실행기·결과)
+source/jev-router-live-check.py          실제 Hermes 런타임 점검 스크립트
 source/jev-router-cross-provider-check.py  provider 전환 실사용 점검(진짜 계정·Jev 키로 턴 2회 실행)
 ```
 
@@ -146,7 +160,7 @@ API 키, Hermes 설정, 대화 DB, 허용 목록(`candidates.json`), 사용 기�
 ## 새 Hermes 설치 후 복원
 
 ### 1. 준비
-- Hermes, Git, GitHub CLI를 설치합니다. 이 비공개 저장소에 접근할 수 있는 계정으로 `gh auth login`을 하고, 이어서 `gh auth setup-git`을 실행합니다.
+- Hermes, Git을 설치합니다. GitHub CLI를 사용하거나 저장소에 변경을 푸시하려면 GitHub CLI도 설치하고, 계정으로 `gh auth login`과 `gh auth setup-git`을 실행합니다. 이 저장소는 공개 저장소입니다.
 - 쓰려는 모델 provider를 Hermes에 로그인합니다(`hermes model` 또는 `hermes auth`). 허용 모델은 **이 단계에서 인증한 provider 안에서만** 고를 수 있습니다.
 - `$HERMES_HOME/.env`에 키를 넣습니다. 편집기로 직접 넣고, 채팅에는 붙여 넣지 않습니다.
   - `TYPESAFE_API_KEY=...`: Jev 키입니다(console.typesafe.ai/keys). 없으면 라우팅하지 않고 원래 모델로 실행합니다. OpenRouter를 거치려면 `hermes config set plugins.entries.jev-router.settings.route openrouter`를 실행하고 `OPENROUTER_API_KEY`를 사용합니다.
@@ -244,6 +258,7 @@ provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만�
 ## 변경 이력
 | 버전 | 내용 |
 |---|---|
+| 0.15.0 | 로컬 위임 "상위 모델 설계·검수, 로컬 구현" 구조: `Test command:` 줄이 없으면 로컬 자동 배정 제외, Jev 로컬 안내 문구 갱신("느림" 삭제)과 `local_note` 실측 설정, 로컬 위임 종료 기록(`kind=local_done`: 자식 상태·시간·관측된 쓰기 대상)과 리포트 집계, 위임 지침에 작업 카드·직접 검증·로컬 1회 재시도 후 승격 추가(자동 검증은 아님). 시범 운영 12건(첫 시도 11/12, 재시도 후 12/12) |
 | 0.14.0 | 프로젝트별 모델 고정 선택 창 추가(로컬 `model_aliases` 전부 + 허용 모델). 고정 프로젝트는 메인·하위 에이전트 모두 그 모델만 사용(Jev·태그·잔량·로컬 별칭 무시, 위임 대체 경로 없음), 로컬 고정은 메인 대화도 해당 엔드포인트로 전환. 제외·고정은 나중 저장이 이김. 문서 최신화: 로컬 모델 예시를 Qwen4(Splash)로, `/delegation` 명령 안내 삭제(현재 Hermes에 없음), 로컬 동시 요청 처리 방식과 한계 명시 |
 | 0.13.1 | 로컬 위임이 Splash 서버도 지원: llama-server `/slots`가 404이면 Splash `/status`로 사용 중 여부와 문맥 크기를 확인 |
 | 0.13.0 | Jev 라우팅 제외 프로젝트 선택 창 추가(프로젝트 이름순). 제외된 프로젝트는 메인 대화 라우팅을 건너뛰고 하위 에이전트는 기본 위임 경로 사용. 프로젝트 판별 실패 시 해당 호출의 라우팅을 건너뜀 |

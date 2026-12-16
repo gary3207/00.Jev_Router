@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.14.0
+version: 0.15.0
 author: gary3207
 license: MIT
 ---
@@ -95,17 +95,31 @@ user asks, for example because models changed or new scores are needed:
 ## Local model (subagents only, when `local_alias` is set)
 
 The local model (a `model_aliases` entry on a llama-server or Splash server; currently `local-qwen4`, Qwen4 on
-Splash port 8081) saves subscription tokens but is slower and takes one task at a time. Jev never picks it for main
+Splash port 8081) saves subscription tokens and takes one task at a time. Jev never picks it for main
 turns; only a project pin (`local:<alias>`) runs a main turn locally. It needs `delegation.backend: jev`: with
 `default` Hermes never calls Jev, so `local_alias` has no effect. Older records mention GLM-5.3-Flash
 (`local-flash`, `#sub:flash`, 65,536-token slot); that setup is retired.
 
-1. **Tier**: set `jev_tier` only when you designed the work or will verify it. `L` = clear spec, verifiable by a test
-   command, about 3 files / 300 lines (tests, boilerplate, mechanical refactors, scripts) → local. `F` = design,
-   ambiguous spec, security/auth/crypto, DB migration, destructive ops, concurrency, hard-to-reproduce bugs, 5+ files,
+**Division of work: you design and review, the local model implements.** It does well on implementation whose design
+is already fixed and poorly on finding where or why to change code. Before an `L` task, write a task card in
+`context`:
+
+```
+Files you may change: <paths>            (everything else is read-only)
+Interface: <signatures / CLI / data format the code must match>
+Rules: no new dependencies; keep existing behavior and error handling; no unrelated edits
+Test command: <cmd>                      (tests you wrote first, or existing tests)
+```
+
+1. **Tier**: set `jev_tier` only when you designed the work and will verify it. `L` = the card above, about 3 files /
+   300 lines (tests, boilerplate, mechanical refactors, scripts, functions with a fixed spec) → local. `F` = design,
+   ambiguous spec, finding a root cause, security/auth/crypto, DB migration, destructive ops, concurrency, 5+ files,
    user-facing Korean docs → frontier (Jev still picks which one). Omit it (or `A`) to let Jev decide; the local model
-   is one of its options.
-2. Without a tier, every task goes local when all subscription providers are under 20% quota; `F` never does.
+   is one of its options. Keep acceptance tests the child cannot see when you can: they catch code fitted to the
+   visible tests.
+2. **No `Test command:` line = never local automatically** (label `로컬 불가(테스트 명령 없음)`), whatever the tier
+   or quota. Manual `#sub:<local>` tags and project pins are explicit choices and skip this rule. Otherwise every
+   task goes local when all subscription providers are under 20% quota; `F` never does.
 3. The local model is skipped (label `로컬 불가(<reason>)`) while a media job holds `local_media_lock`, another
    delegated task holds the local lease, or the server is down/busy. There is no queue: an auto-routed task goes to a
    cloud model, while `#sub:<local>` and a local pin are refused. Send at most one `L` task per batch; the rest go
@@ -115,9 +129,15 @@ turns; only a project pin (`local:<alias>`) runs a main turn locally. It needs `
    context at the configured local server and reserves 8,192 tokens from the slot's context (991,808 task tokens on
    the current 1,000,000-token Qwen4 Splash server). A Splash server (no `/slots`) is read from `/status` as one slot. An oversized or unmeasurable task is excluded even with `L` or low quota. Files
    read later, tool results and accumulated history are not part of this check.
-4. **Verify and escalate**: a route label starting with `로컬` means the task was assigned locally. Run its test
-   command yourself. On failure, timeout (2 h, `delegation.child_timeout_seconds`),
-   `NEEDS_INPUT:` or no change, re-run that task once with `jev_tier: F` and the local attempt's notes in context.
+4. **Verify and escalate**: a route label starting with `로컬` means the task was assigned locally. Never accept the
+   child's own "tests pass" report. (a) Run the test command (and your hidden tests) yourself. (b) `git status` /
+   `git diff --stat`: only the allowed files changed. (c) Read the diff for scope creep, swallowed errors, duplication
+   and needless code. On a test failure re-run once with `jev_tier: L` and the failing output in context; on a second
+   failure, timeout (2 h, `delegation.child_timeout_seconds`), `NEEDS_INPUT:`, no change or edits outside the allowed
+   files, clean up only the local edits while preserving existing user changes, then re-run with `jev_tier: F` plus
+   the local attempt's notes. When the lease is linked to that child, completion writes a `kind=local_done` row in
+   `usage.jsonl` (child status, seconds, `write_file`/`patch` targets); `/jev report` counts them. Terminal edits may
+   be missing, failed writes may appear, and the status is not proof that your tests passed.
 5. After updating the plugin, restart the process that serves the conversation: the gateway for gateway-backed
    sessions, or the local desktop runtime (quit and reopen the app). A new chat in an old process won't reload it.
 

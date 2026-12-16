@@ -106,8 +106,15 @@ def drop_low_quota(cands: dict, usage: dict) -> dict:
     return {k: c for k, c in cands.items() if not low(c)} or cands
 
 
-LOCAL_NOTE = ("로컬 모델: 구독 토큰 0, 느림, 한 번에 1건. 명세가 분명하고 테스트로 확인할 수 있는 코딩"
-              "(테스트 작성, 보일러플레이트, 기계적 리팩터링, 스크립트)에 우선 고려")
+LOCAL_NOTE = ("로컬 모델: 구독 토큰 0, 한 번에 1건, 결과는 부모가 테스트로 검증. 수정할 파일·인터페이스·테스트 명령이 "
+              "주어진 구현(테스트 작성, 보일러플레이트, 기계적 리팩터링, 스크립트, 명세가 정해진 함수)에 우선 고려. "
+              "스스로 원인을 찾거나 설계해야 하는 작업에는 부적합")
+TEST_COMMAND = re.compile(r"(?i)\b(?:test command|테스트 명령)[ \t]*:[ \t]*\S")
+
+
+def has_test_command(text: str) -> bool:
+    """Automatic local routing needs a 'Test command: ...' line the parent will run to verify the child."""
+    return bool(TEST_COMMAND.search(text or ""))
 
 
 def all_low(usage: dict, providers) -> bool:

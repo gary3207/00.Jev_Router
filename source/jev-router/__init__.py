@@ -578,19 +578,23 @@ def _make_backend():
                 "Only when the user named a cloud model for this task: its allowed id 'provider/model'. "
                 "Omit it to let Jev choose.")},
                 "jev_tier": {"type": "string", "enum": ["L", "A", "F"], "description": (
-                    "Set only when YOU designed this work or will verify it. L: clear spec, verifiable by a test "
-                    "command, small (about 3 files / 300 lines) -> local model. F: design, ambiguous spec, security/"
-                    "auth/crypto, DB migration, destructive ops, concurrency, hard-to-reproduce bugs, 5+ files, "
-                    "user-facing Korean docs -> frontier. A or omitted: Jev decides (the local model is one option).")}}
+                    "Set only when YOU designed this work and will verify it. L: you already decided the design; the "
+                    "context names the files it may change, the interfaces/signatures and a line 'Test command: "
+                    "<cmd>' (tests you wrote or existing ones), about 3 files / 300 lines -> local model. F: design, "
+                    "ambiguous spec, finding a root cause, security/auth/crypto, DB migration, destructive ops, "
+                    "concurrency, 5+ files, user-facing Korean docs -> frontier. A or omitted: Jev decides. Without "
+                    "a 'Test command:' line no task is routed to the local model automatically.")}}
 
         def description(self, config):
             return ("Jev routes every task: it picks the model and reasoning effort from the user's allowed models "
                     "(no model argument needed). Children cannot ask the user, so add this line to each task's "
                     f"context: \"{CHILD_PROTOCOL}\" When a result starts with {router.NEEDS_INPUT}, ask the user "
                     "with clarify and run the task again with the answer added to its context. When a result's "
-                    f"route label starts with '{LOCAL_LABEL}', run its test command yourself; on failure, timeout, "
-                    f"{router.NEEDS_INPUT} or no change, re-run that task once with jev_tier F and the local "
-                    "attempt's notes in context.")
+                    f"route label starts with '{LOCAL_LABEL}', verify it yourself before using it: run its test "
+                    "command, check that only the allowed files changed (git status/diff), and review the diff for "
+                    "scope, error handling and duplication. On a test failure re-run it once with jev_tier L and the "
+                    f"failing output in context; on a second failure, timeout, {router.NEEDS_INPUT}, no change or "
+                    "files outside the allowed list, re-run it with jev_tier F and the local attempt's notes.")
 
         def route_task(self, task, config):
             default = {k: v for k, v in dict(config).items() if k != "service_tier"}
@@ -763,11 +767,20 @@ def on_subagent_start(child_goal=None, child_session_id=None, **_):
             _write_json(_lease_path(), {**lease, "child": child_session_id or "?", "ts": time.time()})
 
 
-def on_subagent_stop(child_session_id=None, **_):
+def on_subagent_stop(child_session_id=None, child_status=None, duration_ms=None, tool_call_history=None, **_):
     with _lease_lock:
         lease = _read_json(_lease_path())
-        if lease and child_session_id and lease.get("child") == child_session_id:
-            _lease_path().unlink(missing_ok=True)
+        if not (lease and child_session_id and lease.get("child") == child_session_id):
+            return
+        _lease_path().unlink(missing_ok=True)
+    # What the local child touched, for the parent's scope check and later success-rate review.
+    files = sorted({str(((t.get("tool_input") or {}).get("targets") or {}).get("path"))
+                    for t in tool_call_history or [] if isinstance(t, dict)
+                    and t.get("tool_name") in ("write_file", "patch")
+                    and ((t.get("tool_input") or {}).get("targets") or {}).get("path")})
+    _log({"ts": round(time.time()), "kind": "local_done", "child": child_session_id, "status": child_status,
+          "secs": round(duration_ms / 1000) if isinstance(duration_ms, (int, float)) else None,
+          "files": files, "goal": str(lease.get("goal") or "")[:120]})
 
 
 def _route_manual(task: Mapping, cands: dict, local: dict | None) -> dict | None:
@@ -806,6 +819,8 @@ def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None) -
             note = f" · F 등급({LOCAL_LABEL} 제외)"
         else:
             reason = _local_unavailable(local, task)
+            if not reason and not router.has_test_command(f"{task.get('goal') or ''}\n{task.get('context') or ''}"):
+                reason = "테스트 명령 없음"  # unverifiable work stays on frontier models
             if not reason:
                 why = router.local_first(tier, router.all_low(usage, providers))
                 if why:
@@ -828,7 +843,9 @@ def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None) -
     options = router.options(list(kept.values()), aa, usage, effort_cfg, extra)
     if local and offer:
         slug = router.aa_slug(local["model"], "max")
-        options[offer] = f"{router.bench_text(aa.get(slug), extra.get(slug))} | {router.LOCAL_NOTE}"
+        note_cfg = str(_cfg("local_note", "") or "")
+        options[offer] = f"{router.bench_text(aa.get(slug), extra.get(slug))} | {router.LOCAL_NOTE}" + (
+            f" | {note_cfg}" if note_cfg else "")
     route, key = _jev_key()
     try:
         state = pol.task_state(task.get("goal") or "", task.get("context") or "", bool(_cfg("send_context", True)))

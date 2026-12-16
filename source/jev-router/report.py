@@ -51,9 +51,13 @@ def summarize(rows: list) -> dict:
     s = {"calls": 0, "turns": 0, "by_model": {}, "switches": 0, "switch_turns": 0, "switch_loss": 0.0,
          "actual": 0.0, "baseline": 0.0, "jev": 0.0,
          "prompt": 0, "cache": 0, "jev_ms": [], "down": [0, 0.0, 0.0], "up": [0, 0.0, 0.0], "unrouted": 0,
-         "unpriced": 0, "tasks": 0, "task_models": {}, "task_fail": 0}
+         "unpriced": 0, "tasks": 0, "task_models": {}, "task_fail": 0, "local_done": {}}
     prev_prompt, prev_key = {}, {}
     for r in rows:
+        if r.get("kind") == "local_done":
+            st = str(r.get("status") or "?")
+            s["local_done"][st] = s["local_done"].get(st, 0) + 1
+            continue
         if r.get("kind") == "task":
             s["tasks"] += 1
             if r.get("error"):
@@ -142,6 +146,8 @@ def render(s: dict, window: str, label: str = "") -> str:
     if s["tasks"]:
         dist = " · ".join(f"{m} {n}" for m, n in sorted(s["task_models"].items(), key=lambda x: -x[1]))
         lines.append(f"하위 에이전트: {s['tasks']}건 · {dist or '-'}" + (f" · Jev 실패 {s['task_fail']}건" if s["task_fail"] else ""))
+    if s["local_done"]:
+        lines.append("로컬 위임 종료: " + ", ".join(f"{k} {v}건" for k, v in sorted(s["local_done"].items())))
     lines.append(f"Jev 비용: {_usd(s['jev'])}")
     notes = []
     if s["calls"] and s["turns"] < 50:
