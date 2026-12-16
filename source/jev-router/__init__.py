@@ -56,35 +56,42 @@ def _projects() -> list:
         return [p.to_dict() for p in sorted(list_projects(conn), key=lambda p: p.name.casefold())]
 
 
-def _project_excluded(session_id: str = "") -> bool:
+EXCLUDED = "exclude"  # _project_route result: skip Jev; any other non-None result is a pinned provider/model
+
+
+def _project_route(session_id: str = ""):
+    """None = Jev routes; EXCLUDED = skip Jev; else the project's pinned 'provider/model'."""
     excluded = _read_json(_home() / "excluded-projects.json") or []
-    if not excluded:
-        return False
+    pins = _read_json(_home() / "pinned-projects.json") or {}
+    if not excluded and not pins:
+        return None
     try:
         if not session_id:
             from gateway.session_context import bound_session_env
             session_id = bound_session_env("HERMES_SESSION_ID")
         if not session_id:
-            logger.warning("jev-router: cannot identify session for project exclusion; routing skipped")
-            return True
+            logger.warning("jev-router: cannot identify session for project rules; routing skipped")
+            return EXCLUDED
         from persistence_assembly import open_persistence_reader
         from persistence.core.identity import SessionId
         from hermes_cli.projects_db import connect_closing, get_project, project_for_path
         with open_persistence_reader(_home().parent, record_init_error=False) as reader:
             session = reader.sessions.get(SessionId(session_id))
         if not session:
-            logger.warning("jev-router: session not found for project exclusion; routing skipped")
-            return True
+            logger.warning("jev-router: session not found for project rules; routing skipped")
+            return EXCLUDED
         if session.project_id == "":
-            return False
+            return None
         with connect_closing() as conn:
             project = get_project(conn, session.project_id) if session.project_id else None
             if not project or project.archived:
                 project = project_for_path(conn, session.cwd or "")
-        return bool(project and project.id in excluded)
+        if not project:
+            return None
+        return EXCLUDED if project.id in excluded else pins.get(project.id)
     except Exception:
-        logger.warning("jev-router: project exclusion lookup failed; routing skipped", exc_info=True)
-        return True
+        logger.warning("jev-router: project rule lookup failed; routing skipped", exc_info=True)
+        return EXCLUDED
 
 
 # ── settings (plugins.entries.jev-router.settings.*) ───────────────────────────
@@ -263,7 +270,8 @@ def on_pre_llm_call(**kw):
             str(kw.get("platform") or "") in ("cron", "subagent"):
         return None  # subagents are routed by the delegation backend; cron/kanban keep their model
     session_id, turn_id = str(kw.get("session_id") or ""), str(kw.get("turn_id") or "")
-    if _project_excluded(session_id):
+    rule = _project_route(session_id)
+    if rule == EXCLUDED:
         return None
     text = _user_text(kw.get("user_message")).strip()
     if not text or text.startswith("/") or not session_id or not turn_id:
@@ -271,7 +279,7 @@ def on_pre_llm_call(**kw):
     with _lock:
         s = _session.setdefault(session_id, {"recent": [], "current": None})
         _turn[turn_id] = {"state": pol.build_state(text, s["recent"], bool(_cfg("send_context", True))),
-                          "manual": _manual_main(text)}
+                          "manual": _manual_main(text), "pin": rule}
         s["recent"] = (s["recent"] + [text])[-2:]
         for k in list(_turn)[: max(0, len(_turn) - _MAX_TURNS)]:
             _turn.pop(k, None)
@@ -312,7 +320,8 @@ def _find_agent(session_id: str):
 
 def _switch_provider(agent, provider: str, model: str) -> None:
     """Move the live agent to another provider like `/model` does (client, credentials, api_mode rebuilt; a failed
-    switch is rolled back by Hermes and raises). shortcut: private Hermes helpers; revisit on Hermes updates."""
+    switch is rolled back by Hermes and raises). provider "" = model is a model_aliases name (its own endpoint and
+    key). shortcut: private Hermes helpers; revisit on Hermes updates."""
     from hermes_cli.model_switch import switch_model
     r = switch_model(raw_input=model, current_provider=agent.provider, current_model=agent.model,
                      current_base_url=agent.base_url or "", current_api_key=agent.api_key or "",
@@ -365,6 +374,28 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     data["from_key"] = s["current"] or live  # the model that ran last turn: what this turn switches from
     effort_cfg = _effort()
     aa = _aa(block=False)
+    pin = data.get("pin")
+    if pin and pin.startswith("local:"):  # local pin: move the agent onto the alias' own endpoint first
+        a = _local_aliases().get(pin[6:])
+        if not a or agent is None:
+            data["error"] = f"프로젝트 고정 로컬 모델 {pin[6:]}" + (" 설정이 없습니다" if not a else "로 전환할 수 없습니다(세션 에이전트 없음)")
+            return
+        if (agent.model, (agent.base_url or "").rstrip("/")) != (a["model"], str(a["base_url"]).rstrip("/")):
+            try:
+                _switch_provider(agent, "", pin[6:])
+            except Exception as exc:
+                data["error"] = f"프로젝트 고정 로컬 모델 전환 실패({pin[6:]}): {str(exc)[:80]}"
+                return
+        provider = data["provider"] = str(agent.provider or "")
+        pin = f"{provider}/{agent.model}"
+    if pin:  # project pin: only this model runs, Jev is not asked (tags and quota do not apply)
+        if agent is None and pin.split("/", 1)[0] != provider:
+            data["error"] = f"프로젝트 고정 모델 {pin.split('/', 1)[1]}로 전환할 수 없습니다(세션 에이전트 없음)"
+            return
+        d = pol.Decision(ladder=[pin], tier=0, effort=effort_cfg if effort_cfg in pol.EFFORTS else "medium",
+                         asked=0, probs=[1.0], cont=0.0, stakes=0.0, tags=["프로젝트 고정"])
+        _commit_turn(data, s, agent, provider, live, d, None, aa, effort_cfg)
+        return
     cands = {router.key(c): c for c in router.load(_config_path())}
     for k in (live, s["base"]):  # the live and the session's own model are always allowed
         cands.setdefault(k, dict(zip(("provider", "model"), k.split("/", 1))))
@@ -407,6 +438,11 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
             return
         prices = {k: router.price(k.split("/", 1)[1], aa, effort_cfg) for k in keys}
         d = pol.decide(r.answers, keys, current, ms=r.ms, prices=prices, prefix=s.get("prefix", 0))
+    _commit_turn(data, s, agent, provider, live, d, r, aa, effort_cfg)
+
+
+def _commit_turn(data: dict, s: dict, agent, provider: str, live: str, d, r, aa: dict, effort_cfg: str) -> None:
+    """Move the live agent to the decided provider (if needed) and store the decision for the middleware."""
     target_provider, target = d.key.split("/", 1)
     if agent is not None and target_provider != provider:
         try:
@@ -511,7 +547,8 @@ def on_transform_llm_output(**kw):
     else:
         return None
     data["lined"] = True
-    return f"{prefix}\n\n{text}"
+    # Fenced: shown on screen, but Desktop read-aloud skips code blocks, so the header is never spoken.
+    return f"```\n{prefix}\n```\n\n{text}"
 
 
 # ── subagents: delegation backend "jev" ───────────────────────────────────────
@@ -557,8 +594,24 @@ def _make_backend():
 
         def route_task(self, task, config):
             default = {k: v for k, v in dict(config).items() if k != "service_tier"}
-            if _project_excluded():
+            rule = _project_route()
+            if rule == EXCLUDED:
                 return default
+            if rule and rule.startswith("local:"):  # same guards as '#sub:<local>': lease + budget, refuse if busy
+                local = _local_route(rule[6:])
+                if not local:
+                    raise DelegationRouteError(f"프로젝트 고정 로컬 모델 {rule[6:]} 설정이 없습니다")
+                row = {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "pin": True}
+                reason = _local_unavailable(local, task)
+                if not reason:
+                    result, reason = _go_local(task, local, row, "프로젝트 고정")
+                    if result:
+                        return {**result, "fallback_providers": []}
+                raise DelegationRouteError(f"프로젝트 고정 {rule[6:]}: {LOCAL_LABEL} 불가({reason}). 다른 모델로 옮기지 않습니다")
+            if rule:  # project pin beats jev_model, #sub: tags and the local model
+                provider, model = rule.split("/", 1)
+                _log({"ts": round(time.time()), "kind": "task", "task": task.get("index"), "model": rule, "pin": True})
+                return {"provider": provider, "model": model, "label": "jev: 프로젝트 고정", "fallback_providers": []}
             cands = {router.key(c): c for c in router.load(_config_path())}
             local = _local_route()
             if local:
@@ -572,7 +625,7 @@ def _make_backend():
             else:
                 result = _route_manual(task, cands, local) or _route_task(task, cands, default, local)
             if local:
-                # An inherited fallback must not send a task to Flash without checking its budget and lease.
+                # An inherited fallback must not send a task to the local model without checking its budget and lease.
                 fallbacks = config.get("fallback_providers")
                 root, names = _llama_root(local["base_url"]), (local["model"], _local_alias())
                 result["fallback_providers"] = [
@@ -606,9 +659,9 @@ def _local_aliases() -> dict:
         return {}
 
 
-def _local_route() -> dict | None:
-    """Route for the local model from Hermes model_aliases[<local_alias>], or None when not configured."""
-    a = _local_aliases().get(_local_alias())
+def _local_route(alias: str = "") -> dict | None:
+    """Route for a local model from Hermes model_aliases[<alias or local_alias>], or None when not configured."""
+    a = _local_aliases().get(alias or _local_alias())
     if not a:
         return None
     return {**{k: a[k] for k in ("model", "base_url", "api_key") if a.get(k)},
@@ -851,24 +904,47 @@ def _save_selection(cands: list, local_alias) -> tuple:
     return [], _refresh_aa_for(new)
 
 
+def _pin_options() -> dict:
+    """Project pin choices: {group: [[value, label], ...]} — every local model_aliases entry ('local:<alias>')
+    first, then Jev's allowed list ('provider/model') by provider."""
+    groups = {"로컬 모델": [[f"local:{a}", f"{a} · {Path(str(v['model'])).name}"] for a, v in _local_aliases().items()]}
+    for c in router.load(_config_path()):
+        groups.setdefault(c["provider"], []).append([router.key(c), c["model"]])
+    return {g: items for g, items in groups.items() if items}
+
+
 def _models(args: dict, **_) -> str:
     action = args.get("action")
-    if action in ("projects_show", "projects_widget", "projects_save"):
+    if action in ("projects_show", "projects_widget", "projects_save", "pins_widget", "pins_save"):
         projects = _projects()
-        path = _home() / "excluded-projects.json"
-        excluded = _read_json(path) or []
+        path, pin_path = _home() / "excluded-projects.json", _home() / "pinned-projects.json"
+        excluded, pins = _read_json(path) or [], _read_json(pin_path) or {}
+        known = {p["id"] for p in projects}
         if action == "projects_show":
-            return _ok(projects=projects, excluded=excluded)
+            return _ok(projects=projects, excluded=excluded, pins=pins)
         if action == "projects_save":
             selected = args.get("projects")
-            if not isinstance(selected, list) or any(not isinstance(p, str) for p in selected) or not set(selected) <= ({p["id"] for p in projects} | set(excluded)):
+            if not isinstance(selected, list) or any(not isinstance(p, str) for p in selected) or not set(selected) <= (known | set(excluded)):
                 return _ok(error="invalid project selection; nothing saved")
             _write_json(path, list(dict.fromkeys(selected)))
+            _write_json(pin_path, {p: m for p, m in pins.items() if p not in selected})  # last action wins
             return _ok(saved=len(set(selected)))
-        out = _home() / "projects.html"
-        tpl = (Path(__file__).parent / "projects-widget.html").read_text(encoding="utf-8")
+        if action == "pins_save":
+            chosen = args.get("pins")
+            offered = {v for items in _pin_options().values() for v, _ in items} | set(pins.values())
+            if not isinstance(chosen, dict) or not set(chosen) <= (known | set(pins)) or \
+                    any(not isinstance(m, str) or m not in offered for m in chosen.values()):
+                return _ok(error="invalid project pins (unknown project, or model not in the allowed list or "
+                                 "local models); nothing saved")
+            _write_json(pin_path, chosen)
+            _write_json(path, [p for p in excluded if p not in chosen])  # last action wins
+            return _ok(saved=len(chosen))
+        pin_ui = action == "pins_widget"
+        out = _home() / ("pins.html" if pin_ui else "projects.html")
+        tpl = (Path(__file__).parent / ("pins-widget.html" if pin_ui else "projects-widget.html")).read_text(encoding="utf-8")
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(router.render_widget(tpl, {}, excluded, facts={"projects": projects}), encoding="utf-8")
+        out.write_text(router.render_widget(tpl, _pin_options() if pin_ui else {}, pins if pin_ui else excluded,
+                                            facts={"projects": projects, "excluded": excluded}), encoding="utf-8")
         return _ok(path=str(out), show=f'::preview{{file="{out.as_posix()}"}}')
     if action == "available":
         return _ok(available=_available(), local={a: _local_text(v) for a, v in _local_aliases().items()},
@@ -920,10 +996,14 @@ MODELS_SCHEMA = {
                     "the local alias; action=save stores the list (validated against available) and, when "
                     "local_alias is given, the local model (empty = off): the user's picks, later the AA refresh "
                     "job's recommendations. action=projects_widget opens the excluded projects picker; "
-                    "projects_show lists projects and exclusions; projects_save saves the projects array."),
+                    "projects_show lists projects, exclusions and pins; projects_save saves the projects array. "
+                    "action=pins_widget opens the per-project model pin picker; pins_save saves the pins object. "
+                    "A project is either excluded or pinned: the later save wins."),
     "parameters": {"type": "object", "properties": {
-        "action": {"type": "string", "enum": ["status", "options", "widget", "available", "show", "save", "projects_widget", "projects_show", "projects_save"]},
+        "action": {"type": "string", "enum": ["status", "options", "widget", "available", "show", "save", "projects_widget", "projects_show", "projects_save", "pins_widget", "pins_save"]},
         "projects": {"type": "array", "items": {"type": "string"}, "description": "projects_save: excluded project IDs (empty removes all exclusions)."},
+        "pins": {"type": "object", "additionalProperties": {"type": "string"},
+                 "description": "pins_save: {project_id: 'provider/model'} for every pinned project (omitted = unpinned)."},
         "message": {"type": "string", "description": "widget only: status text shown at the top (e.g. save result)."},
         "local_alias": {"type": "string", "description": "save only: model_aliases name of the local model for "
                                                          "subagents; omit = unchanged, empty = off."},

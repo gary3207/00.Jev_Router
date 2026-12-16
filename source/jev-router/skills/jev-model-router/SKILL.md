@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.13.1
+version: 0.14.0
 author: gary3207
 license: MIT
 ---
@@ -43,6 +43,10 @@ benchmark scores, price and live subscription quota. It works in two places, wit
 ## Excluding projects
 
 When the user asks to select projects excluded from Jev, call `jev_router_models action=projects_widget` and display its `show` line alone. When a hidden turn starts `jev-router projects save `, parse the JSON array after it and call `jev_router_models action=projects_save` with `projects` set to that array, then report the result. Reopening the widget shows the saved selection. Only registered, active Hermes projects are selectable. Excluded projects skip Jev on main turns and use the configured default delegation route for subagents. Selection is per profile.
+
+## Pinning a model per project
+
+When the user asks to pin (고정) a model for a project, call `jev_router_models action=pins_widget` and display its `show` line alone. When a hidden turn starts `jev-router pins save `, parse the JSON object after it (`{project_id: "provider/model"}`, every pinned project) and call `jev_router_models action=pins_save` with `pins` set to it, then report the result. A pinned project's main turns and subagents run only that model: Jev, `#name`/`#sub:` tags, `jev_model`, quota and the configured `local_alias` are ignored, and subagent fallbacks are cleared. Choices are every local `model_aliases` entry (stored as `local:<alias>`) plus the allowed list. A local pin moves the main-turn agent onto that alias' endpoint; for subagents it takes the local lease and budget check like `#sub:<local>` and refuses (never reroutes) when busy. A project is either excluded or pinned: saving one removes the project from the other (the later save wins). Main-turn pins need main routing on (`enabled`); subagent pins need `delegation.backend: jev`.
 
 ## Updating the list after first setup
 
@@ -90,8 +94,11 @@ user asks, for example because models changed or new scores are needed:
 
 ## Local model (subagents only, when `local_alias` is set)
 
-The local model (a `model_aliases` entry, e.g. llama-server) saves subscription tokens but is slower and takes one
-task at a time. It is never used for main turns.
+The local model (a `model_aliases` entry on a llama-server or Splash server; currently `local-qwen4`, Qwen4 on
+Splash port 8081) saves subscription tokens but is slower and takes one task at a time. Jev never picks it for main
+turns; only a project pin (`local:<alias>`) runs a main turn locally. It needs `delegation.backend: jev`: with
+`default` Hermes never calls Jev, so `local_alias` has no effect. Older records mention GLM-5.3-Flash
+(`local-flash`, `#sub:flash`, 65,536-token slot); that setup is retired.
 
 1. **Tier**: set `jev_tier` only when you designed the work or will verify it. `L` = clear spec, verifiable by a test
    command, about 3 files / 300 lines (tests, boilerplate, mechanical refactors, scripts) → local. `F` = design,
@@ -100,11 +107,13 @@ task at a time. It is never used for main turns.
    is one of its options.
 2. Without a tier, every task goes local when all subscription providers are under 20% quota; `F` never does.
 3. The local model is skipped (label `로컬 불가(<reason>)`) while a media job holds `local_media_lock`, another
-   delegated task holds the local lease, or the server is down/busy. Send at most one `L` task per batch; the rest go
-   to frontier.
+   delegated task holds the local lease, or the server is down/busy. There is no queue: an auto-routed task goes to a
+   cloud model, while `#sub:<local>` and a local pin are refused. Send at most one `L` task per batch; the rest go
+   to frontier. The lease does not cover sessions that chose the local model directly, Kanban jobs on the same
+   server, or two processes (Desktop and gateway) claiming at the same instant; those cases queue inside the server.
    Jev Router uses one `local_alias` and never switches or starts the server. It tokenizes the full task goal and
-   context at the configured local server and reserves 8,192 tokens from the slot's context (57,344 task tokens on
-   a 65,536-token Flash slot). A Splash server (no `/slots`) is read from `/status` as one slot. An oversized or unmeasurable task is excluded even with `L` or low quota. Files
+   context at the configured local server and reserves 8,192 tokens from the slot's context (991,808 task tokens on
+   the current 1,000,000-token Qwen4 Splash server). A Splash server (no `/slots`) is read from `/status` as one slot. An oversized or unmeasurable task is excluded even with `L` or low quota. Files
    read later, tool results and accumulated history are not part of this check.
 4. **Verify and escalate**: a route label starting with `로컬` means the task was assigned locally. Run its test
    command yourself. On failure, timeout (2 h, `delegation.child_timeout_seconds`),
@@ -116,8 +125,8 @@ task at a time. It is never used for main turns.
 
 The user can name a model in the message; Jev is then not asked for that turn or task.
 - Main turn: `#<name>` in the user message, e.g. `#gpt-6-sol 설계 검토`. Allowed cloud models only; a local name is refused.
-- Subagent: `#sub:<name>` in the task goal or context, e.g. `#sub:flash 테스트 작성`. Use the `local_alias` without
-  its `local-` prefix (`local-flash` → `flash`) or an allowed cloud short name.
+- Subagent: `#sub:<name>` in the task goal or context, e.g. `#sub:qwen4 테스트 작성`. Use the `local_alias` without
+  its `local-` prefix (`local-qwen4` → `qwen4`) or an allowed cloud short name.
 - Unknown names on the main turn are ignored (ordinary hashtags). An unknown `#sub:` name refuses the task.
   When an explicit local choice is unavailable or over its input budget, refuse with the reason, never silently
   move it to Frontier. Full guide: README 「수동 모델 선택 태그」.
@@ -133,7 +142,10 @@ job in the plugin README (step 5): `--no-agent --script jev_report.py`, delivere
 - A route label `jev 실패(...) → 기본 경로` means Jev was not reachable (often `missing_key`): the task ran on the
   default delegation route. A header `⚠️ 라우팅 안 됨 · ...` means the main turn kept the session model. Report it.
 - `delegate_task` refusing `jev_model` means the session's tools were built for another backend: tell the user to
-  run `/delegation jev --now` or start `/new`.
+  run `/jev setup` (applies from the next turn) or start `/new`.
+- This Hermes has no `/delegation` command (Desktop: `unsupported_command`). To change the subagent backend use
+  `/jev setup`, or on the Mac `hermes config set delegation.backend jev|default` (new sessions). Check it with
+  `hermes config get delegation.backend`; do not tell the user to type `/delegation ...`.
 - Main-turn routing spans every allowed provider; if Hermes internals change and the agent cannot be found it falls back to the session's provider.
 - Subagents get a subset of tools and no memory. Put required paths and rules in `context`.
 - `jev_router_models action=options` shows what Jev sees for subagent picks; use it to explain a choice.

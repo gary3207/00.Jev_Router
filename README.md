@@ -62,29 +62,36 @@ llm_request middleware
 
 ## 로컬 모델 위임 (하위 에이전트 전용)
 
-Hermes의 `model_aliases`에 llama-server 또는 Splash 모델을 등록하고 Jev Router의 `local_alias`로 지정합니다. 로컬 모델은 하나만 등록하며, Jev Router가 서버를 기동하거나 모델을 교체하지 않습니다.
+Jev가 로컬 모델을 고르는 것은 하위 에이전트 위임뿐입니다. 메인 대화가 로컬 모델로 실행되는 경우는 프로젝트 모델 고정(`local:<별칭>`)뿐이며, 이 경우 Jev는 판단하지 않습니다.
+
+Hermes의 `model_aliases`에 llama-server 또는 Splash 모델을 등록하고 Jev Router의 `local_alias`로 지정합니다. 로컬 모델은 하나만 지정하며, Jev Router가 서버를 기동하거나 모델을 교체하지 않습니다. 현재 운영 값은 Qwen4(Splash, 8081)입니다. 이전 기록의 GLM-5.3-Flash(`local-flash`, `#sub:flash`, 8080)는 더 이상 쓰지 않습니다.
 
 ```yaml
 model_aliases:
-  local-flash:
+  local-qwen4:
     provider: custom
-    model: glm-5.3-flash
-    base_url: http://127.0.0.1:8080/v1
+    model: Qwen4-35B-A3B
+    base_url: http://127.0.0.1:8081/v1
 plugins:
   entries:
     jev-router:
       settings:
-        local_alias: local-flash
+        local_alias: local-qwen4
+delegation:
+  backend: jev          # 없으면 로컬 위임을 포함한 하위 에이전트 라우팅 전체가 동작하지 않음
 ```
 
+- **전제 조건**: 로컬 위임은 `delegation.backend: jev`일 때만 동작합니다. `default`이면 Hermes가 Jev를 호출하지 않으므로 `local_alias`를 저장해도 로컬로 가지 않습니다. 확인: `hermes config get delegation.backend`.
 - **등급 `jev_tier`**: `L`은 로컬 우선, `F`는 로컬을 제외합니다. `A` 또는 미지정이면 Jev가 판단합니다. 모든 구독 잔량이 20% 미만이면 `F`를 제외하고 로컬을 우선합니다.
-- **한 번에 1건**: `local_media_lock`, 위임 임대 또는 서버 상태(llama-server `/slots`, `/slots`가 404이면 Splash `/status`)에서 사용 중·응답 없음이 확인되면 로컬을 제외합니다. 임대는 `subagent_stop`에서 해제되며, 시작 못 한 임대는 120초 뒤, 시작한 임대는 2시간 10분 뒤 만료됩니다.
-- **긴 입력**: 위임의 `goal`과 `context`를 설정된 로컬 서버의 `/tokenize`로 세고, `/slots`가 알려 준 빈 슬롯의 문맥 크기(Splash는 `/status`의 `maximum_context_tokens`)에서 8,192토큰을 뺀 값을 입력 예산으로 씁니다. Flash의 현재 65,536토큰 슬롯에서는 **57,344토큰**까지입니다. 이를 넘거나 확인할 수 없으면 `L`·잔량 부족 경로에서도 로컬을 제외하고, `#sub:flash`로 명시했다면 이유와 함께 거부합니다. 여유분은 시스템 프롬프트·도구·출력용이며 출력 상한은 아닙니다. 위임 후 읽는 파일·도구 결과·누적 이력은 사전에 측정할 수 없습니다.
+- **한 번에 1건 (대기열 없음)**: 로컬 서버는 한 번에 한 작업만 받습니다. `local_media_lock`, 위임 임대 또는 서버 상태(llama-server `/slots`, `/slots`가 404이면 Splash `/status`)에서 사용 중·응답 없음이 확인되면 로컬을 제외합니다. 기다리지 않습니다: Jev 자동 배정은 클라우드 모델로 가고, `#sub:<로컬>`·로컬 고정은 `로컬 불가(사유)`로 거부합니다. 임대는 `subagent_stop`에서 해제되며, 시작 못 한 임대는 120초 뒤, 시작한 임대는 2시간 10분 뒤 만료됩니다.
+- **긴 입력**: 위임의 `goal`과 `context`를 설정된 로컬 서버의 `/tokenize`로 세고, `/slots`가 알려 준 빈 슬롯의 문맥 크기(Splash는 `/status`의 `maximum_context_tokens`)에서 8,192토큰을 뺀 값을 입력 예산으로 씁니다. 현재 Qwen4 Splash(`maximum_context_tokens` 1,000,000)에서는 **991,808토큰**까지입니다. 이를 넘거나 확인할 수 없으면 `L`·잔량 부족 경로에서도 로컬을 제외하고, `#sub:qwen4`로 명시했다면 이유와 함께 거부합니다. 여유분은 시스템 프롬프트·도구·출력용이며 출력 상한은 아닙니다. 위임 후 읽는 파일·도구 결과·누적 이력은 사전에 측정할 수 없습니다.
 - **검증·승격**: 라벨이 `로컬`로 시작하면 부모가 테스트를 실행하고, 실패·시간 초과(`delegation.child_timeout_seconds` 7200)·`NEEDS_INPUT`·변경 없음이면 `jev_tier: F`로 한 번만 다시 위임합니다.
 
-Flash는 위임 시작 전에만 선택합니다. 실행 중 다른 모델이 실패해도 `delegation.fallback_providers`에서 Flash로 돌아가지는 않습니다. 명시한 클라우드 폴백은 유지됩니다.
+로컬 모델은 위임 시작 전에만 선택합니다. 실행 중 다른 모델이 실패해도 `delegation.fallback_providers`에서 로컬로 돌아가지는 않습니다. 명시한 클라우드 폴백은 유지됩니다.
 
-0.9.x에서 옮길 때는 `local_models`, `local_switch`, `local_idle_revert_s`를 지우고 `local_alias`에 실제 서버 모델의 별칭을 지정하세요. 기존 `#sub:glm53`은 더 이상 유효하지 않습니다.
+임대가 막지 못하는 경우가 있습니다. (1) 위임 밖에서 같은 로컬 서버를 쓰는 대화(세션 모델을 직접 `local-qwen4`로 고른 대화)나 Kanban 작업은 임대를 잡지 않습니다. 그 대화가 응답 사이에 쉬는 동안에는 서버가 비어 보여 위임이 들어갈 수 있고, 이후 두 요청은 서버 안에서 차례를 기다립니다. (2) 임대 파일의 확인·기록은 프로세스 사이에서 원자적이지 않으므로, Desktop과 gateway가 같은 순간에 로컬을 잡으면 드물게 둘 다 들어갈 수 있습니다. 둘 다 결과를 망가뜨리지 않고 느려지기만 합니다.
+
+0.9.x에서 옮길 때는 `local_models`, `local_switch`, `local_idle_revert_s`를 지우고 `local_alias`에 실제 서버 모델의 별칭을 지정하세요. 예전 태그 `#sub:glm53`, `#sub:flash`는 현재 `local_alias`와 맞지 않아 거부됩니다.
 
 ## 수동 모델 선택 태그
 
@@ -93,11 +100,11 @@ Jev 판단을 건너뛰고 사용자가 고른 모델로 작업할 때 `#` 태�
 | 적용 대상 | 형식 | 예 |
 |---|---|---|
 | 메인 대화 (이번 턴) | `#이름` | `#gpt-6-sol 이 설계 검토해줘` |
-| 서브에이전트 위임 (delegate_task) | `#sub:이름` | `#sub:flash 테스트 작성하고 실행해줘` |
+| 서브에이전트 위임 (delegate_task) | `#sub:이름` | `#sub:qwen4 테스트 작성하고 실행해줘` |
 
 **이름으로 인정되는 것**
 - 메인: 허용 목록의 클라우드 모델 이름. 모델명 뒷부분(`gpt-6-sol`)이나 `provider/model` 전체를 씁니다. 두 모델이 같은 짧은 이름을 가지면 그 이름은 쓰지 않습니다.
-- 서브: 위 클라우드 이름, 또는 `local_alias`에서 `local-` 접두어를 뺀 이름(`local-flash` → `flash`).
+- 서브: 위 클라우드 이름, 또는 `local_alias`에서 `local-` 접두어를 뺀 이름(`local-qwen4` → `qwen4`).
 
 **동작**
 - 메인: 태그가 있으면 Jev를 묻지 않고 그 모델로 이번 턴을 실행합니다. 라벨은 `⚙️ <모델> · 수동 #<이름>`입니다.
@@ -107,7 +114,7 @@ Jev 판단을 건너뛰고 사용자가 고른 모델로 작업할 때 `#` 태�
 **거부되는 경우 (사용자에게 이유를 보여 줍니다)**
 - 허용되지 않은 `#sub:` 이름: 위임이 시작되지 않습니다.
 - 로컬이 사용 중이거나 서버가 응답하지 않거나 문맥 한도를 넘으면 `로컬 불가(사유)`로 거부합니다. 다른 모델로 바꾸지 않습니다.
-- 메인 대화에 현재 로컬 이름(`#flash`)을 쓰면: `⚠️ 라우팅 안 됨` 줄로 이유를 보여 주고, 세션 모델로 실행합니다. 메인 대화의 로컬 모델 지원은 아직 없습니다.
+- 메인 대화에 현재 로컬 이름(`#qwen4`)을 쓰면: `⚠️ 라우팅 안 됨` 줄로 이유를 보여 주고, 세션 모델로 실행합니다. 메인 대화를 로컬 모델로 돌리려면 프로젝트 모델 고정을 씁니다.
 
 **규칙**
 - 아는 이름만 태그로 인정합니다. `이슈 #12`처럼 모르는 해시태그는 무시합니다. 경로나 URL 속 `#`도 무시합니다.
@@ -126,6 +133,8 @@ source/jev-router/
   router.py                  허용 목록 검증·저장, AA 이름 매핑·강도 순 정렬·가격, Jev 선택지, 위젯 렌더링
   report.py                  usage.jsonl 리포트 (단독 실행 가능: python3 report.py --window 7d)
   widget.html                허용 모델 체크 화면 템플릿
+  projects-widget.html       Jev 라우팅 제외 프로젝트 선택 화면
+  pins-widget.html           프로젝트별 모델 고정 화면
   skills/jev-model-router/   번들 Skill
   tests/                     단위 테스트 (provider 전환 포함)
 source/jev-router-live-check.py          실제 Hermes 런타임 점검 스크립트(임시 HERMES_HOME, Jev는 가짜 응답)
@@ -158,6 +167,7 @@ hermes plugins list --plain --no-bundled
 - 저장할 때 이 환경에서 인증된 모델 목록과 대조해 검증합니다. 저장 위치는 `$HERMES_HOME/jev-router/candidates.json`이며 프로필별로 따로 저장됩니다.
 - 선택 화면은 저장 후에도 다시 열 수 있습니다. 채팅에 `Jev 허용 모델 다시 고르기`라고 요청하거나 `/jev model`을 사용합니다.
 - 특정 프로젝트를 제외하려면 채팅에 `Jev 라우팅 제외 프로젝트 선택해줘`라고 요청하고 프로젝트를 체크해 저장합니다. 등록된 프로젝트를 프로필별로 선택하며, 제외된 프로젝트의 메인 대화는 기존 모델을 유지하고 하위 에이전트는 기본 위임 경로를 사용합니다. 프로젝트 판별에 실패하면 안전을 위해 해당 호출의 Jev 라우팅을 건너뜁니다.
+- 특정 프로젝트를 한 모델로 고정하려면 채팅에 `Jev 프로젝트 모델 고정해줘`라고 요청하고, 프로젝트마다 모델을 골라 저장합니다. 고정된 프로젝트의 메인 대화와 하위 에이전트는 그 모델로만 실행됩니다(Jev·`#이름`/`#sub:` 태그·잔량·로컬 모델 무시, 하위 에이전트 대체 경로 없음). 고를 수 있는 모델은 등록된 로컬 모델(`model_aliases`) 전부와 Jev 허용 모델입니다. 로컬 모델을 고정하면 메인 대화도 그 로컬 엔드포인트로 전환되고, 하위 에이전트는 로컬 서버가 사용 중이거나 문맥 한도를 넘으면 다른 모델로 옮기지 않고 거부합니다. 한 프로젝트는 제외 또는 고정 중 하나만 적용되며, 나중에 저장한 쪽이 이깁니다. 메인 대화 고정은 메인 라우팅이 켜져 있어야(`/jev on`), 하위 에이전트 고정은 `delegation.backend: jev`여야 적용됩니다.
 
 ### 4. 켜기
 ```text
@@ -169,9 +179,13 @@ hermes plugins list --plain --no-bundled
 - 메인 턴 라우팅 켜기(`plugins.entries.jev-router.settings.enabled`)
 - `delegation.backend: jev` 설정. 현재 세션은 다음 턴부터, 다른 세션은 `/new` 이후부터 적용됩니다.
 
+하위 에이전트 라우팅만 켜려면 Mac 터미널에서 `hermes config set delegation.backend jev`를 실행합니다(새 세션부터 적용). 현재 Hermes에는 `/delegation` 명령이 없습니다(Desktop에서 `unsupported_command`). 이전 기록·문서의 `/delegation jev`, `/delegation jev --now`, `/delegation default` 안내는 무시하세요.
+
 끄는 방법은 다음과 같습니다.
 - 메인 턴 라우팅: `/jev off`
-- 하위 에이전트 라우팅: `hermes config set delegation.backend default` 또는 `/delegation default`
+- 하위 에이전트 라우팅: `hermes config set delegation.backend default`
+
+현재 상태 확인: `/jev doctor` 또는 `hermes config get delegation.backend`, `hermes config get plugins.entries.jev-router.settings`.
 
 ### 5. 매일 리포트 (선택)
 ```text
@@ -230,6 +244,7 @@ provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만�
 ## 변경 이력
 | 버전 | 내용 |
 |---|---|
+| 0.14.0 | 프로젝트별 모델 고정 선택 창 추가(로컬 `model_aliases` 전부 + 허용 모델). 고정 프로젝트는 메인·하위 에이전트 모두 그 모델만 사용(Jev·태그·잔량·로컬 별칭 무시, 위임 대체 경로 없음), 로컬 고정은 메인 대화도 해당 엔드포인트로 전환. 제외·고정은 나중 저장이 이김. 문서 최신화: 로컬 모델 예시를 Qwen4(Splash)로, `/delegation` 명령 안내 삭제(현재 Hermes에 없음), 로컬 동시 요청 처리 방식과 한계 명시 |
 | 0.13.1 | 로컬 위임이 Splash 서버도 지원: llama-server `/slots`가 404이면 Splash `/status`로 사용 중 여부와 문맥 크기를 확인 |
 | 0.13.0 | Jev 라우팅 제외 프로젝트 선택 창 추가(프로젝트 이름순). 제외된 프로젝트는 메인 대화 라우팅을 건너뛰고 하위 에이전트는 기본 위임 경로 사용. 프로젝트 판별 실패 시 해당 호출의 라우팅을 건너뜀 |
 | 0.12.0 | 허용 모델 저장 시 새로 고른 모델의 AA 점수가 캐시에 없으면 즉시 AA 캐시 갱신(선택 창·`/jev model` 공통), 결과를 저장 응답에 표시 |

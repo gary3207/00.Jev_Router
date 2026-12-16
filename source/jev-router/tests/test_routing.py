@@ -112,18 +112,21 @@ class ProjectExclusionTest(Base):
                    "hermes_cli.projects_db": db}
         plugin._write_json(HOME / "jev-router" / "excluded-projects.json", ["p1"])
         with patch.dict(sys.modules, modules):
-            self.assertTrue(plugin._project_excluded("s1"))
+            self.assertEqual(plugin._project_route("s1"), plugin.EXCLUDED)
             session.project_id = None
-            self.assertFalse(plugin._project_excluded("s1"))
+            self.assertIsNone(plugin._project_route("s1"))
             plugin._write_json(HOME / "jev-router" / "excluded-projects.json", ["p2"])
-            self.assertTrue(plugin._project_excluded("s1"))
+            self.assertEqual(plugin._project_route("s1"), plugin.EXCLUDED)
+            plugin._write_json(HOME / "jev-router" / "pinned-projects.json", {"p2": "anthropic/claude-haiku-5-5"})
+            plugin._write_json(HOME / "jev-router" / "excluded-projects.json", [])
+            self.assertEqual(plugin._project_route("s1"), "anthropic/claude-haiku-5-5")
             session.project_id = ""
-            self.assertFalse(plugin._project_excluded("s1"))
+            self.assertIsNone(plugin._project_route("s1"))
 
     def test_missing_session_is_safely_skipped_when_exclusions_exist(self):
         plugin._write_json(HOME / "jev-router" / "excluded-projects.json", ["p1"])
         with patch.dict(sys.modules, {"gateway.session_context": types.SimpleNamespace(bound_session_env=lambda _: "")}):
-            self.assertTrue(plugin._project_excluded())
+            self.assertEqual(plugin._project_route(), plugin.EXCLUDED)
 
     def test_widget_includes_projects_and_saved_selection(self):
         with patch.object(plugin, "_projects", return_value=[{"id": "p1", "name": "one"}]):
@@ -134,12 +137,108 @@ class ProjectExclusionTest(Base):
             self.assertIn('"saved": ["p1"]', html)
 
     def test_excluded_project_skips_main_and_delegation_routing(self):
-        with patch.object(plugin, "_project_excluded", return_value=True, create=True):
+        with patch.object(plugin, "_project_route", return_value=plugin.EXCLUDED):
             plugin.on_pre_llm_call(session_id="excluded", turn_id="excluded-turn", user_message="hello")
             self.assertNotIn("excluded-turn", plugin._turn)
             route = plugin._make_backend().route_task({"goal": "work"}, {"model": "default-model"})
             self.assertEqual(route["model"], "default-model")
             self.assertEqual(self.asked, [])
+
+
+class ProjectPinTest(Base):
+    PROJECTS = [{"id": "p1", "name": "one"}, {"id": "p2", "name": "two"}]
+    AVAIL = {"anthropic": ["claude-haiku-5-5", "claude-opus-5-5"], "openai-codex": ["gpt-6-sol"]}
+    LOCALS = {"local-qwen4": {"model": "/m/Qwen4-35B.gguf", "base_url": "http://127.0.0.1:8081/v1"}}
+
+    def setUp(self):
+        super().setUp()
+        self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+
+    def models(self, **args):
+        with patch.object(plugin, "_projects", return_value=self.PROJECTS), \
+                patch.object(plugin, "_available", return_value=self.AVAIL), \
+                patch.object(plugin, "_local_aliases", return_value=self.LOCALS):
+            return json.loads(plugin._models(args))
+
+    def test_last_action_wins_between_pin_and_exclusion(self):
+        self.models(action="projects_save", projects=["p1", "p2"])
+        self.assertEqual(self.models(action="pins_save", pins={"p1": "openai-codex/gpt-6-sol"})["saved"], 1)
+        shown = self.models(action="projects_show")
+        self.assertEqual((shown["excluded"], shown["pins"]), (["p2"], {"p1": "openai-codex/gpt-6-sol"}))
+        self.models(action="projects_save", projects=["p1"])
+        shown = self.models(action="projects_show")
+        self.assertEqual((shown["excluded"], shown["pins"]), (["p1"], {}))
+
+    def test_pin_save_rejects_unknown_model_or_project(self):
+        self.assertIn("error", self.models(action="pins_save", pins={"p1": "openai-codex/nope"}))
+        self.assertIn("error", self.models(action="pins_save", pins={"px": "openai-codex/gpt-6-sol"}))
+        self.assertIn("error", self.models(action="pins_save", pins={"p1": "anthropic/claude-opus-5-5"}))  # not allowed
+        self.assertIn("error", self.models(action="pins_save", pins={"p1": "local:nope"}))
+        self.assertEqual(self.models(action="projects_show")["pins"], {})
+        self.assertEqual(self.models(action="pins_save", pins={"p1": "local:local-qwen4"})["saved"], 1)
+
+    def test_pin_widget_offers_only_allowed_and_local_models(self):
+        self.models(action="pins_save", pins={"p1": "anthropic/claude-haiku-5-5"})
+        html = Path(self.models(action="pins_widget")["path"]).read_text()
+        self.assertIn('"name": "two"', html)
+        self.assertIn('"openai-codex/gpt-6-sol"', html)
+        self.assertIn('"local:local-qwen4"', html)
+        self.assertNotIn("claude-opus-5-5", html)
+        self.assertIn('"saved": {"p1": "anthropic/claude-haiku-5-5"}', html)
+
+    def test_pinned_local_model_main_turn_switches_to_the_alias(self):
+        agent = types.SimpleNamespace(provider="anthropic", model="claude-haiku-5-5", base_url="")
+        calls = []
+
+        def switch(a, provider, model):
+            calls.append((provider, model))
+            a.provider, a.model, a.base_url = "custom", "/m/Qwen4-35B.gguf", "http://127.0.0.1:8081/v1"
+        data = {"state": {}, "pin": "local:local-qwen4"}
+        with patch.object(plugin, "_switch_provider", switch), patch.object(plugin, "_local_aliases", return_value=self.LOCALS):
+            plugin._decide_turn(data, "pin-l", agent, "anthropic", "claude-haiku-5-5")
+        self.assertEqual(calls, [("", "local-qwen4")])
+        self.assertEqual((data["decision"].key, data["provider"]), ("custom//m/Qwen4-35B.gguf", "custom"))
+        self.assertEqual(self.asked, [])
+
+    def test_pinned_local_model_delegation_uses_lease_or_refuses(self):
+        with patch.object(plugin, "_project_route", return_value="local:local-qwen4"), \
+                patch.object(plugin, "_local_aliases", return_value=self.LOCALS):
+            with patch.object(plugin, "_local_unavailable", return_value=""):
+                r = plugin._make_backend().route_task({"goal": "x"}, {"model": "default"})
+            self.assertEqual((r["model"], r["base_url"], r["fallback_providers"]),
+                             ("/m/Qwen4-35B.gguf", "http://127.0.0.1:8081/v1", []))
+            self.assertTrue(plugin._lease_path().exists())
+            with patch.object(plugin, "_local_unavailable", return_value="다른 요청 처리 중"):
+                with self.assertRaises(Exception) as cm:
+                    plugin._make_backend().route_task({"goal": "x"}, {"model": "default"})
+            self.assertIn("다른 요청 처리 중", str(cm.exception))
+
+    def test_pinned_project_main_turn_uses_only_the_pinned_model(self):
+        self.save("anthropic/claude-haiku-5-5")  # main turn: pin bypasses the ladder (no AA score or 2nd model needed)
+        with patch.object(plugin, "_project_route", return_value="openai-codex/gpt-6-sol"):
+            plugin.on_pre_llm_call(session_id="pin-s", turn_id="pin-t", user_message="#claude-haiku-5-5 hi")
+        data = plugin._turn["pin-t"]
+        agent = types.SimpleNamespace(provider="anthropic", model="claude-haiku-5-5")
+        with patch.object(plugin, "_switch_provider", lambda *a: None):
+            plugin._decide_turn(data, "pin-s", agent, "anthropic", "claude-haiku-5-5")
+        self.assertEqual(self.asked, [])
+        self.assertEqual(data["decision"].key, "openai-codex/gpt-6-sol")
+        self.assertIn("프로젝트 고정", data["decision"].line())
+
+    def test_pinned_project_main_turn_without_agent_cannot_cross_provider(self):
+        data = {"state": {}, "pin": "openai-codex/gpt-6-sol"}
+        plugin._decide_turn(data, "pin-s2", None, "anthropic", "claude-haiku-5-5")
+        self.assertNotIn("decision", data)
+        self.assertIn("프로젝트 고정", data["error"])
+
+    def test_pinned_project_delegation_overrides_tags_and_jev_model(self):
+        self.save("anthropic/claude-haiku-5-5")
+        with patch.object(plugin, "_project_route", return_value="openai-codex/gpt-6-sol"):
+            for task in ({"goal": "x"}, {"goal": "x #sub:claude-haiku-5-5"},
+                         {"goal": "x", "jev_model": "anthropic/claude-haiku-5-5"}):
+                r = plugin._make_backend().route_task(task, {"model": "default"})
+                self.assertEqual((r["provider"], r["model"]), ("openai-codex", "gpt-6-sol"))
+        self.assertEqual(self.asked, [])
 
 
 class JevTransportTest(unittest.TestCase):
@@ -229,7 +328,7 @@ class MainTurnTest(Base):
                                    response_model="claude-haiku-5-5",
                                    usage={"prompt_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100})
         head = plugin.on_transform_llm_output(turn_id="t1", response_text="hello")
-        self.assertTrue(head.startswith("⚙️ claude-haiku-5-5") and head.endswith("hello"))
+        self.assertTrue(head.startswith("```\n⚙️ claude-haiku-5-5") and head.endswith("```\n\nhello"))
         self.assertIsNone(plugin.on_transform_llm_output(turn_id="t1", response_text=head))  # once per turn
         log = (HOME / "jev-router" / "usage.jsonl").read_text()
         row = json.loads(log.splitlines()[0])
