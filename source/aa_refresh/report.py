@@ -44,7 +44,7 @@ def fmt(v, nd=1):
 def model_row(p, mid, base, note):
     slug = base + "-medium"
     a = api.get(slug) or {}
-    ev, pr, pf = a.get("evaluations") or {}, a.get("pricing") or {}, a.get("performance") or {}
+    ev, pr, pf = a.get("evaluations") or {}, a.get("pricing") or {}, a.get("performance_v3") or {}  # legacy "performance" is null since 2026-12-10
     site = merged["models"].get(slug)
     cost = ((a.get("artificial_analysis_intelligence_index_cost") or {}).get("cost_per_task") or {}).get("total_cost")
     if site:
@@ -62,8 +62,8 @@ def model_row(p, mid, base, note):
             f"<td><b>{fmt(ev.get('artificial_analysis_intelligence_index'))}</b></td>"
             f"<td>{fmt(ev.get('artificial_analysis_engineering_index'))}</td>{tds}"
             f"<td>${fmt(pr.get('price_1m_input_tokens'))}/${fmt(pr.get('price_1m_output_tokens'))}</td>"
-            f"<td>{'$%.2f' % cost if cost else '–'}</td><td>{fmt(round(pf['median_output_tokens_per_second']) if pf.get('median_output_tokens_per_second') else None)}</td>"
-            f"<td>{fmt(pf.get('median_time_to_first_token_seconds'))}</td><td class=s>{src}</td></tr>")
+            f"<td>{'$%.2f' % cost if cost else '–'}</td><td>{fmt(round(pf['mean_output_tokens_per_second']) if pf.get('mean_output_tokens_per_second') else None)}</td>"
+            f"<td>{fmt(pf.get('mean_time_to_first_token_seconds'))}</td><td class=s>{src}</td></tr>")
 
 
 def table(provider):

@@ -3,3 +3,5 @@ __pycache__/
 reports/
 # graphify-context sync cache (generated)
 source/.graphify-cache/
+# AA comparison-page dumps (personal-use data, not for a public repo)
+source/aa_refresh/aa/
