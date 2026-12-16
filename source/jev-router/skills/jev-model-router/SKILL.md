@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.13.0
+version: 0.13.1
 author: gary3207
 license: MIT
 ---
@@ -103,8 +103,8 @@ task at a time. It is never used for main turns.
    delegated task holds the local lease, or the server is down/busy. Send at most one `L` task per batch; the rest go
    to frontier.
    Jev Router uses one `local_alias` and never switches or starts the server. It tokenizes the full task goal and
-   context at the configured llama-server and reserves 8,192 tokens from the slot's context (57,344 task tokens on
-   a 65,536-token Flash slot). An oversized or unmeasurable task is excluded even with `L` or low quota. Files
+   context at the configured local server and reserves 8,192 tokens from the slot's context (57,344 task tokens on
+   a 65,536-token Flash slot). A Splash server (no `/slots`) is read from `/status` as one slot. An oversized or unmeasurable task is excluded even with `L` or low quota. Files
    read later, tool results and accumulated history are not part of this check.
 4. **Verify and escalate**: a route label starting with `로컬` means the task was assigned locally. Run its test
    command yourself. On failure, timeout (2 h, `delegation.child_timeout_seconds`),

@@ -626,9 +626,23 @@ def _llama_root(base_url: str | None) -> str:
 
 
 def _slots(base_url: str) -> list:
-    # shortcut: llama-server /slots (on by default); other local servers need their own busy check
-    with urllib.request.urlopen(_llama_root(base_url) + "/slots", timeout=1.5) as r:
-        return json.load(r)
+    root = _llama_root(base_url)
+    try:
+        with urllib.request.urlopen(root + "/slots", timeout=1.5) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code != 404:
+            raise
+    # Splash has one local worker from Jev's perspective, backed by /status instead of /slots.
+    with urllib.request.urlopen(root + "/status", timeout=3) as r:
+        status = json.load(r)
+    active = status["active_requests"]
+    prep = [status["frontend"][k] for k in ("active", "waiting")]
+    if (status["ready"] is not True or status["transport"]["status_stale"] is not False
+            or not isinstance(active, list) or any(type(n) is not int or n < 0 for n in prep)):
+        raise ValueError("Splash status unavailable")
+    return [{"n_ctx": status["maximum_context_tokens"], "is_processing": bool(active or any(prep))}]
 
 
 def _lease_path() -> Path:

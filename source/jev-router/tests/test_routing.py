@@ -482,6 +482,26 @@ class LocalTest(Base):
         self.assertEqual(self.asked, [])
         self.assertFalse(plugin._lease_active())
 
+    def test_splash_local_route_uses_live_status_and_token_budget(self):
+        state = {"ready": True, "transport": {"status_stale": False}, "active_requests": [],
+                 "frontend": {"active": 0, "waiting": 0}, "maximum_context_tokens": 8196}
+
+        def splash(req, *, timeout):
+            if req == "http://127.0.0.1:8080/slots":
+                raise plugin.urllib.error.HTTPError(req, 404, "", None, io.BytesIO())
+            if req == "http://127.0.0.1:8080/status":
+                return io.BytesIO(json.dumps(state).encode())
+            return self.llama(req, timeout=timeout)
+
+        self.open_url.side_effect = splash
+        route = {"base_url": "http://127.0.0.1:8080/v1"}
+        self.assertEqual(plugin._local_unavailable(route, {"goal": "a b c d"}), "")
+        self.assertIn("문맥 한도 초과", plugin._local_unavailable(route, {"goal": "a b c d e"}))
+        state["active_requests"] = [{"phase": "prefill"}]
+        self.assertEqual(plugin._local_unavailable(route, {}), "다른 요청 처리 중")
+        state["transport"]["status_stale"] = True
+        self.assertEqual(plugin._local_unavailable(route, {}), "서버 응답 없음")
+
     def test_tokenizer_failure_excludes_local(self):
         self.open_url.side_effect = [io.BytesIO(json.dumps(self.slots).encode()), OSError("timeout")]
         self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
