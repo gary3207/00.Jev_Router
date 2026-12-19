@@ -94,8 +94,8 @@ user asks, for example because models changed or new scores are needed:
 
 ## Local model (subagents only, when `local_alias` is set)
 
-The local model (a `model_aliases` entry on a llama-server or Splash server; currently `local-qwen4`, Qwen4 on
-Splash port 8081) saves subscription tokens and takes one task at a time. Jev never picks it for main
+The local model (a `model_aliases` entry on a llama-server or Splash server; currently `local-glimmer`, Muse Glimmer 1.5 on
+llama.cpp port 8081) saves subscription tokens and takes one task at a time. Jev never picks it for main
 turns; only a project pin (`local:<alias>`) runs a main turn locally. It needs `delegation.backend: jev`: with
 `default` Hermes never calls Jev, so `local_alias` has no effect. Older records mention GLM-5.3-Flash
 (`local-flash`, `#sub:flash`, 65,536-token slot); that setup is retired.
@@ -127,7 +127,7 @@ Test command: <cmd>                      (tests you wrote first, or existing tes
    server, or two processes (Desktop and gateway) claiming at the same instant; those cases queue inside the server.
    Jev Router uses one `local_alias` and never switches or starts the server. It tokenizes the full task goal and
    context at the configured local server and reserves 8,192 tokens from the slot's context (991,808 task tokens on
-   the current 1,000,000-token Qwen4 Splash server). A Splash server (no `/slots`) is read from `/status` as one slot. An oversized or unmeasurable task is excluded even with `L` or low quota. Files
+   the current 1,000,000-token Glimmer llama.cpp server). A Splash server (no `/slots`) is read from `/status` as one slot. An oversized or unmeasurable task is excluded even with `L` or low quota. Files
    read later, tool results and accumulated history are not part of this check.
 4. **Verify and escalate**: a route label starting with `로컬` means the task was assigned locally. Never accept the
    child's own "tests pass" report. (a) Run the test command (and your hidden tests) yourself. (b) `git status` /
@@ -145,8 +145,8 @@ Test command: <cmd>                      (tests you wrote first, or existing tes
 
 The user can name a model in the message; Jev is then not asked for that turn or task.
 - Main turn: `#<name>` in the user message, e.g. `#gpt-6-sol 설계 검토`. Allowed cloud models only; a local name is refused.
-- Subagent: `#sub:<name>` in the task goal or context, e.g. `#sub:qwen4 테스트 작성`. Use the `local_alias` without
-  its `local-` prefix (`local-qwen4` → `qwen4`) or an allowed cloud short name.
+- Subagent: `#sub:<name>` in the task goal or context, e.g. `#sub:glimmer 테스트 작성`. Use the `local_alias` without
+  its `local-` prefix (`local-glimmer` → `glimmer`) or an allowed cloud short name.
 - Unknown names on the main turn are ignored (ordinary hashtags). An unknown `#sub:` name refuses the task.
   When an explicit local choice is unavailable or over its input budget, refuse with the reason, never silently
   move it to Frontier. Full guide: README 「수동 모델 선택 태그」.
