@@ -59,6 +59,40 @@ def _projects() -> list:
 EXCLUDED = "exclude"  # _project_route result: skip Jev; any other non-None result is a pinned provider/model
 
 
+def _session_record(session_id: str = ""):
+    """The calling session's persisted record (project_id, cwd), or None when it cannot be identified."""
+    if not session_id:
+        from gateway.session_context import bound_session_env
+        session_id = bound_session_env("HERMES_SESSION_ID")
+    if not session_id:
+        return None
+    from persistence_assembly import open_persistence_reader
+    from persistence.core.identity import SessionId
+    with open_persistence_reader(_home().parent, record_init_error=False) as reader:
+        return reader.sessions.get(SessionId(session_id))
+
+
+def _widget_path(name: str, session_id: str = "") -> Path:
+    """Where a picker HTML goes. Desktop renders ::preview inline only for files inside the session's workspace
+    (cwd), so write to a self-gitignored <cwd>/.jev-router/; fall back to the profile dir (card only)."""
+    try:
+        cwd = getattr(_session_record(session_id), "cwd", "") or ""
+    except Exception:
+        logger.warning("jev-router: session cwd lookup failed; widget falls back to profile dir", exc_info=True)
+        cwd = ""
+    if cwd and Path(cwd).is_dir():
+        d = Path(cwd) / ".jev-router"
+        try:
+            d.mkdir(exist_ok=True)
+            ignore = d / ".gitignore"
+            if not ignore.exists():
+                ignore.write_text("*\n", encoding="utf-8")
+            return d / name
+        except OSError:
+            logger.warning("jev-router: cannot write widget into %s; using profile dir", d, exc_info=True)
+    return _home() / name
+
+
 def _project_route(session_id: str = ""):
     """None = Jev routes; EXCLUDED = skip Jev; else the project's pinned 'provider/model'."""
     excluded = _read_json(_home() / "excluded-projects.json") or []
@@ -66,17 +100,8 @@ def _project_route(session_id: str = ""):
     if not excluded and not pins:
         return None
     try:
-        if not session_id:
-            from gateway.session_context import bound_session_env
-            session_id = bound_session_env("HERMES_SESSION_ID")
-        if not session_id:
-            logger.warning("jev-router: cannot identify session for project rules; routing skipped")
-            return EXCLUDED
-        from persistence_assembly import open_persistence_reader
-        from persistence.core.identity import SessionId
         from hermes_cli.projects_db import connect_closing, get_project, project_for_path
-        with open_persistence_reader(_home().parent, record_init_error=False) as reader:
-            session = reader.sessions.get(SessionId(session_id))
+        session = _session_record(session_id)
         if not session:
             logger.warning("jev-router: session not found for project rules; routing skipped")
             return EXCLUDED
@@ -930,7 +955,7 @@ def _pin_options() -> dict:
     return {g: items for g, items in groups.items() if items}
 
 
-def _models(args: dict, **_) -> str:
+def _models(args: dict, session_id: str = "", **_) -> str:
     action = args.get("action")
     if action in ("projects_show", "projects_widget", "projects_save", "pins_widget", "pins_save"):
         projects = _projects()
@@ -957,7 +982,7 @@ def _models(args: dict, **_) -> str:
             _write_json(path, [p for p in excluded if p not in chosen])  # last action wins
             return _ok(saved=len(chosen))
         pin_ui = action == "pins_widget"
-        out = _home() / ("pins.html" if pin_ui else "projects.html")
+        out = _widget_path("pins.html" if pin_ui else "projects.html", session_id)
         tpl = (Path(__file__).parent / ("pins-widget.html" if pin_ui else "projects-widget.html")).read_text(encoding="utf-8")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(router.render_widget(tpl, _pin_options() if pin_ui else {}, pins if pin_ui else excluded,
@@ -993,7 +1018,7 @@ def _models(args: dict, **_) -> str:
                            for p, ms in avail.items() for m in ms},
                  "quota": {p: router.quota_text(usage.get(p)) for p in avail},
                  "local": {a: _local_text(v) for a, v in _local_aliases().items()}, "local_alias": _local_alias()}
-        out = _home() / "setup.html"
+        out = _widget_path("setup.html", session_id)
         tpl = (Path(__file__).parent / "widget.html").read_text(encoding="utf-8")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(router.render_widget(tpl, avail, saved, args.get("message", ""), facts), encoding="utf-8")

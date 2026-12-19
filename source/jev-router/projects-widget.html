@@ -24,8 +24,10 @@
     label.append(cb, " ", document.createTextNode(p.name), detail); list.append(label);
   }
   document.getElementById("save").addEventListener("click", e => {
-    e.target.disabled = true; e.target.textContent = "저장 요청 중…";
-    window.hermes.send("jev-router projects save " + JSON.stringify([...chosen]));
+    const b = e.target, show = (t, busy) => { b.textContent = t; b.disabled = busy; };
+    if (!window.hermes) { show("채팅 안 위젯에서만 저장됩니다", false); return; }  // side preview pane has no hermes.send
+    show("저장 요청 중…", true);
+    window.hermes.send("jev-router projects save " + JSON.stringify([...chosen])).then(a => a && a.ok ? show("저장 요청 전송됨 ✓", true) : show("전송 실패(" + (a && a.error) + ") · 다시 저장", false));
   });
 })();
 </script>

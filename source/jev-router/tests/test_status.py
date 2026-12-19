@@ -67,6 +67,23 @@ class StatusTest(unittest.TestCase):
         self.assertIn("show", out)
         self.assertIn('"saved": [{"provider": "p", "model": "m"}]', html)
 
+    def test_widget_path_inside_session_workspace(self):
+        # Desktop renders ::preview inline only for files inside the session cwd; outside it shows a card.
+        import tempfile
+        orig_rec, orig_home = plugin._session_record, plugin._home
+        cwd, home = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        plugin._home = lambda: home
+        try:
+            plugin._session_record = lambda _sid="": types.SimpleNamespace(cwd=str(cwd))
+            self.assertEqual(plugin._widget_path("setup.html", "s1"), cwd / ".jev-router" / "setup.html")
+            self.assertEqual((cwd / ".jev-router" / ".gitignore").read_text(), "*\n")
+            plugin._session_record = lambda _sid="": None
+            self.assertEqual(plugin._widget_path("setup.html"), home / "setup.html")
+            plugin._session_record = lambda _sid="": types.SimpleNamespace(cwd=str(cwd / "gone"))
+            self.assertEqual(plugin._widget_path("pins.html"), home / "pins.html")
+        finally:
+            plugin._session_record, plugin._home = orig_rec, orig_home
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -176,7 +176,8 @@ To reproduce a specific version, append `--ref <commit SHA>`. If a plugin with t
 
 ### 3. Select allowed models (user decision)
 Open a **new session** and ask `jev-model-router 설정해줘`.
-- In the desktop app, a checkbox selection screen appears in the chat. Check only the models to allow and press **Save**.
+- In the desktop app, a checkbox selection screen appears in the chat. Check only the models to allow and press **Save**. The button changes to "저장 요청 전송됨 ✓" once the request is delivered.
+- The picker file is written to `.jev-router/` (git-ignored) in the conversation's working folder. Hermes desktop does not render HTML from outside the working folder inside the chat (only a file card), and saving does not work from the side preview pane.
 - In a messenger or CLI, use clarify multi-select.
 - Choose one local model not from the allowlist but from Hermes `model_aliases` entries with `model` and `base_url` (custom endpoint). Changing it via the selection screen's "local model" item or `/jev model` saves it in `local_alias`; it is used only for subagent delegation.
 - On saving, the selection is validated against the models authenticated in this environment. It is stored in `$HERMES_HOME/jev-router/candidates.json` separately for each profile.
@@ -259,6 +260,7 @@ If `provider`, `model`, and `api_mode` in the output differ from their initial v
 ## Changelog
 | Version | Changes |
 |---|---|
+| 0.16.0 | Pickers (allowed models, excluded projects, model pins) render inside the chat again: Hermes desktop now shows HTML outside the working folder only as a file card, so picker files are written to `.jev-router/` (auto git-ignored) in the conversation's working folder. The Save button shows the delivery result (sent ✓ / re-enabled on failure; a notice in the side preview pane) |
 | 0.15.0 | Local delegation "parent model designs and reviews, local implements" structure: exclude automatic local assignment without a `Test command:` line, update Jev local guidance (remove "slow") and configure `local_note` measurements, record local delegation completion (`kind=local_done`: child status, time, observed write targets) and aggregate reports, add task card, direct verification, and escalation after one local retry to delegation guidance (guidance, not automatic verification). Pilot: 12 tasks (11/12 first attempt, 12/12 after retry) |
 | 0.14.0 | Add project model pin selection screen (all local `model_aliases` + allowed models). Pinned projects use only that model for main and subagents (Jev, tags, quota, local alias ignored; no delegation fallback), and local pins also switch main conversation to that endpoint. For exclusion vs pin, later save wins. Update docs: local example to Qwen4 (Splash), remove `/delegation` instructions (not in current Hermes), document local concurrent request handling and limitations |
 | 0.13.1 | Local delegation also supports Splash: if llama-server `/slots` returns 404, check busy status and context size through Splash `/status` |

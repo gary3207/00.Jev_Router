@@ -86,8 +86,10 @@
   document.getElementById("save").addEventListener("click", e => {
     const candidates = [...chosen].map(k => { const i = k.indexOf("/"); return { provider: k.slice(0, i), model: k.slice(i + 1) }; });
     if (!candidates.length) { alert("모델을 하나 이상 선택하세요."); return; }
-    e.target.disabled = true; e.target.textContent = "저장 요청 중…";
-    window.hermes.send("jev-router save " + JSON.stringify(Object.keys(F.local).length ? { candidates, local_alias: localAlias } : { candidates }));
+    const b = e.target, show = (t, busy) => { b.textContent = t; b.disabled = busy; };
+    if (!window.hermes) { show("채팅 안 위젯에서만 저장됩니다", false); return; }  // side preview pane has no hermes.send
+    show("저장 요청 중…", true);
+    window.hermes.send("jev-router save " + JSON.stringify(Object.keys(F.local).length ? { candidates, local_alias: localAlias } : { candidates })).then(a => a && a.ok ? show("저장 요청 전송됨 ✓", true) : show("전송 실패(" + (a && a.error) + ") · 다시 저장", false));
   });
   count();
 })();
