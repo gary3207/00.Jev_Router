@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.16.0
+version: 0.17.0
 author: gary3207
 license: MIT
 ---
@@ -108,16 +108,17 @@ is already fixed and poorly on finding where or why to change code. Before an `L
 ```
 Files you may change: <paths>            (everything else is read-only)
 Interface: <signatures / CLI / data format the code must match>
-Rules: no new dependencies; keep existing behavior and error handling; no unrelated edits
+Acceptance criteria: <expected behavior, errors and regressions to check>
+Rules: preserve existing behavior and error handling; no new dependencies or writes outside the allowed files
 Test command: <cmd>                      (tests you wrote first, or existing tests)
 ```
 
-1. **Tier**: set `jev_tier` only when you designed the work and will verify it. `L` = the card above, about 3 files /
-   300 lines (tests, boilerplate, mechanical refactors, scripts, functions with a fixed spec) → local. `F` = design,
-   ambiguous spec, finding a root cause, security/auth/crypto, DB migration, destructive ops, concurrency, 5+ files,
-   user-facing Korean docs → frontier (Jev still picks which one). Omit it (or `A`) to let Jev decide; the local model
-   is one of its options. Keep acceptance tests the child cannot see when you can: they catch code fitted to the
-   visible tests.
+1. **Tier**: use `L` (local first) for low- to medium-complexity implementation when you fixed the design and will
+   verify it. This includes multi-file work such as a specified CLI change spanning the parser, report, CLI and tests.
+   Keep the scope reviewable (typically up to 4 files; guidance, not an enforced limit). Split larger work into
+   independent cards or use `F`. Use `F` for unresolved design, ambiguous specs, root-cause analysis, security/auth/crypto,
+   DB migrations, destructive ops, concurrency, and user-facing Korean docs. `A` or omitted means Jev decides,
+   not medium difficulty. Keep independent acceptance tests out of the child’s view when possible.
 2. **No `Test command:` line = never local automatically** (label `로컬 불가(테스트 명령 없음)`), whatever the tier
    or quota. Manual `#sub:<local>` tags and project pins are explicit choices and skip this rule. Otherwise every
    task goes local when all subscription providers are under 20% quota; `F` never does.
@@ -127,13 +128,13 @@ Test command: <cmd>                      (tests you wrote first, or existing tes
    to frontier. The lease does not cover sessions that chose the local model directly, Kanban jobs on the same
    server, or two processes (Desktop and gateway) claiming at the same instant; those cases queue inside the server.
    Jev Router uses one `local_alias` and never switches or starts the server. It tokenizes the full task goal and
-   context at the configured local server and reserves 8,192 tokens from the slot's context (991,808 task tokens on
-   the current 1,000,000-token Glimmer llama.cpp server). A Splash server (no `/slots`) is read from `/status` as one slot. An oversized or unmeasurable task is excluded even with `L` or low quota. Files
+   context at the configured local server and reserves 8,192 tokens from the slot's context (992,000 task tokens with
+   the current 1,000,192-token Glimmer slot). A Splash server (no `/slots`) is read from `/status` as one slot. An oversized or unmeasurable task is excluded even with `L` or low quota. Files
    read later, tool results and accumulated history are not part of this check.
 4. **Verify and escalate**: a route label starting with `로컬` means the task was assigned locally. Never accept the
    child's own "tests pass" report. (a) Run the test command (and your hidden tests) yourself. (b) `git status` /
-   `git diff --stat`: only the allowed files changed. (c) Read the diff for scope creep, swallowed errors, duplication
-   and needless code. On a test failure re-run once with `jev_tier: L` and the failing output in context; on a second
+   `git diff --stat`: only the allowed files changed. Check successful tool writes when available; temporary out-of-scope
+   scripts might not appear in Git. (c) Read the diff for scope creep, swallowed errors, duplication and needless code. On a test failure re-run once with `jev_tier: L` and the failing output in context; on a second
    failure, timeout (2 h, `delegation.child_timeout_seconds`), `NEEDS_INPUT:`, no change or edits outside the allowed
    files, clean up only the local edits while preserving existing user changes, then re-run with `jev_tier: F` plus
    the local attempt's notes. When the lease is linked to that child, completion writes a `kind=local_done` row in

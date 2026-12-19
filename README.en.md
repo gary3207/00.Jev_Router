@@ -65,45 +65,49 @@ llm_request middleware
 
 ## Local model delegation (subagents only)
 
-Jev selects a local model only for subagent delegation. The main conversation runs on a local model only when a project model is pinned (`local:<별칭>`); in that case Jev does not decide.
+Jev selects a local model only for subagent delegation. The main conversation runs on a local model only when a project model is pinned (`local:<alias>`); in that case Jev does not decide.
 
-Register a llama-server or Splash model in Hermes `model_aliases` and specify it as Jev Router's `local_alias`. Only one local model is specified; Jev Router does not start the server or switch models. The current operational value is Qwen4 (Splash, 8081). GLM-5.3-Flash (`local-flash`, `#sub:flash`, 8080) in earlier records is no longer used.
+Register a llama-server or Splash model in Hermes `model_aliases` and specify it as Jev Router's `local_alias`. Only one local model is specified; Jev Router does not start the server or switch models. The current example is Muse Glimmer 1.5 (`local-glimmer`, llama.cpp on 8081). Qwen4 (Splash) and GLM-5.3-Flash in earlier records are no longer the default local route.
 
 ```yaml
 model_aliases:
-  local-qwen4:
+  local-glimmer:
     provider: custom
-    model: Qwen4-35B-A3B
+    model: Muse-Glimmer-1.5
     base_url: http://127.0.0.1:8081/v1
 plugins:
   entries:
     jev-router:
       settings:
-        local_alias: local-qwen4
+        local_alias: local-glimmer
 delegation:
-  backend: jev          # 없으면 로컬 위임을 포함한 하위 에이전트 라우팅 전체가 동작하지 않음
+  backend: jev          # Required for all Jev subagent routing, including local delegation
 ```
 
 - **Prerequisite**: Local delegation works only with `delegation.backend: jev`. With `default`, Hermes does not call Jev, so saving `local_alias` will not route locally. Check: `hermes config get delegation.backend`.
 - **Division of roles**: The main conversation (parent model) designs and reviews; the local model handles only implementation whose design is complete. Put a task card in the `context` of an `L` task.
   ```text
-  Files you may change: <경로>            (나머지는 읽기 전용)
-  Interface: <시그니처·CLI·데이터 형식>
-  Rules: 새 의존성 금지, 기존 동작·오류 처리 유지, 무관한 수정 금지
-  Test command: <명령>                    (상위 모델이 먼저 쓴 테스트 또는 기존 테스트)
+  Files you may change: <paths>            (everything else is read-only)
+  Interface: <signatures / CLI / data format>
+  Acceptance criteria: <expected behavior, errors and regressions to check>
+  Rules: preserve existing behavior and error handling; no new dependencies or writes outside the allowed files
+  Test command: <cmd>                      (tests written by the parent first, or existing tests)
   ```
-- **Tier `jev_tier`**: `L` prefers local; `F` excludes local. With `A` or no tier specified, Jev decides. If all subscription quotas are below 20%, local is preferred except for `F`.
-- **Test command required (0.15.0)**: Without a `Test command: <명령>` (or `테스트 명령: <명령>`) line in `goal` or `context`, automatic local assignment is disabled regardless of tier or quota (label `로컬 불가(테스트 명령 없음)`). Manual `#sub:<로컬>` tags and project pins are explicit user choices and are exempt.
-- **Local information visible to Jev (0.15.0)**: The local option includes its AA score and common guidance (zero subscription tokens, one task at a time, suitable for implementation with a defined specification). Model-specific measurements are appended via the `local_note` setting. Example: `hermes config set plugins.entries.jev-router.settings.local_note "자체 코딩 시험 하·중하·중·중상 27/27, 상 3/5 · 코드 생성 약 390 tok/s"`.
-- **One task at a time (no queue)**: The local server accepts one task at a time. If `local_media_lock`, a delegation lease, or server status (llama-server `/slots`, or Splash `/status` if `/slots` returns 404) indicates busy or no response, local is excluded. There is no waiting: Jev automatic assignment goes to a cloud model, while `#sub:<로컬>` and local pins are rejected with `로컬 불가(사유)`. The lease is released at `subagent_stop`; leases that did not start expire after 120 seconds, and started leases after 2 hours 10 minutes.
-- **Long input**: The delegation `goal` and `context` are counted using the configured local server's `/tokenize`. The input budget is the context size of a free slot reported by `/slots` (Splash uses `maximum_context_tokens` from `/status`) minus 8,192 tokens. On the current Qwen4 Splash (`maximum_context_tokens` 1,000,000), this is **991,808 tokens**. If exceeded or unverifiable, local is excluded even for `L` or low-quota paths; an explicit `#sub:qwen4` is rejected with a reason. The reserve is for system prompt, tools, and output, not an output limit. Files read after delegation, tool results, and accumulated history cannot be measured in advance.
-- **Verification and escalation (0.15.0)**: These verification and file-scope restrictions are instructions to the parent model, not automatically enforced controls. If the label begins with `로컬`, the parent independently verifies rather than trusting the child's "passed" report: (1) run the test command (including hidden tests not shown to the child if possible), (2) use `git status` and `git diff --stat` to check that only allowed files changed, and (3) review the diff for scope violations, ignored errors, duplication, and unnecessary code. On test failure, the parent is instructed to retry once with `jev_tier: L` and the failure output; on a second failure, timeout (`delegation.child_timeout_seconds` 7200), `NEEDS_INPUT`, no changes, or changes outside the allowed scope, it is instructed to clean up local changes while preserving pre-existing user changes and delegate again with `jev_tier: F`. Only the presence of the test command is checked; test execution, success, and file scope are not enforced.
+- **Delegation route `jev_tier` (0.17.0)**:
+  - `L` (local first): use for low- to medium-complexity implementation when the parent fixes the design and acceptance criteria and can verify the result. Example: a specified change spanning the parser, report, CLI and regression tests. Keep the scope reviewable, typically up to 4 files; split larger work into independent cards or use `F`. The file count is guidance, not an enforced limit.
+  - `F` (frontier): exclude automatic local assignment for unresolved design, ambiguous specs, root-cause analysis, security/authentication/cryptography, DB migrations, destructive ops, concurrency, and user-facing Korean docs.
+  - `A` or omitted means automatic selection, not medium difficulty. Local is an option when its guards pass; if all subscription quotas are known and below 20%, local is preferred except for `F`.
+- **Test command required (0.15.0)**: Without a `Test command: <cmd>` (or `테스트 명령: <cmd>`) line in `goal` or `context`, automatic local assignment is disabled regardless of tier or quota (label `로컬 불가(테스트 명령 없음)`). Manual `#sub:<local>` tags and project pins are explicit user choices and are exempt.
+- **Local information visible to Jev (0.15.0)**: The local option includes its AA score and common guidance (zero subscription tokens, one task at a time, suitable for implementation with a defined specification). Model-specific measurements are appended via the `local_note` setting. Example: `hermes config set plugins.entries.jev-router.settings.local_note "Muse Glimmer 1.5: 11/12 first pass, 12/12 after one local retry"`.
+- **One task at a time (no queue)**: The local server accepts one task at a time. If `local_media_lock`, a delegation lease, or server status (llama-server `/slots`, or Splash `/status` if `/slots` returns 404) indicates busy or no response, local is excluded. There is no waiting: Jev automatic assignment goes to a cloud model, while `#sub:<local>` and local pins are rejected with `로컬 불가(사유)`. The lease is released at `subagent_stop`; leases that did not start expire after 120 seconds, and started leases after 2 hours 10 minutes.
+- **Long input**: The delegation `goal` and `context` are counted using the configured local server's `/tokenize`. The input budget is the context size of a free slot reported by `/slots` (Splash uses `maximum_context_tokens` from `/status`) minus 8,192 tokens. A Glimmer slot with a 1,000,192-token context leaves **992,000 tokens** for input. If exceeded or unverifiable, local is excluded even for `L` or low-quota paths; an explicit `#sub:glimmer` is rejected with a reason. The reserve is for system prompt, tools, and output, not an output limit. Files read after delegation, tool results, and accumulated history cannot be measured in advance.
+- **Verification and escalation (0.15.0)**: These verification and file-scope restrictions are instructions to the parent model, not automatically enforced controls. If the label begins with `로컬`, the parent independently verifies rather than trusting the child's "passed" report: (1) run the test command (including hidden tests not shown to the child if possible), (2) use `git status` and `git diff --stat` to check that only allowed files changed, and (3) review the diff for scope violations, ignored errors, duplication, and unnecessary code. Check successful file writes when available; temporary scripts created and then removed outside scope may not appear in Git. On test failure, the parent is instructed to retry once with `jev_tier: L` and the failure output; on a second failure, timeout (`delegation.child_timeout_seconds` 7200), `NEEDS_INPUT`, no changes, or changes outside the allowed scope, it is instructed to clean up local changes while preserving pre-existing user changes and delegate again with `jev_tier: F`. Only the presence of the test command is checked; test execution, success, and file scope are not enforced.
 - **Result logging (0.15.0)**: When the local lease is linked to that child session, completion writes a `kind=local_done` line to `usage.jsonl` with the child's final status, elapsed seconds, and target files observed in `write_file` or `patch` calls; `/jev report` counts these by status. Files changed through terminal commands can be missing, failed write attempts can be included, and the status does not mean the parent's tests passed.
-- **Pilot results**: Of 12 tasks involving 1–3 files with completed designs, 11/12 succeeded on the first attempt and 12/12 after a local retry, with 0 out-of-scope changes. See [Jev_Local_Pilot_20261216.en.md](Jev_Local_Pilot_20261216.en.md).
+- **Pilot results (December 16 and 19, 2026)**: On the same 12 tasks with fixed designs and 1–3 files, [Qwen4](Jev_Local_Pilot_20261216.en.md) and Glimmer both passed 11/12 on the first attempt and 12/12 after one local retry. In a separate set of three harder Glimmer tasks, 3/3 passed functional tests and 2/3 passed when edit scope was included. The specified five-file task passed, but the root-cause task wrote a temporary script outside scope and was escalated. This does not establish the production auto-routing rate or reliability on five-or-more-file work in general.
 
 A local model is selected only before delegation starts. If another model fails during execution, `delegation.fallback_providers` does not fall back to local. Explicit cloud fallbacks remain in effect.
 
-There are cases the lease cannot prevent. (1) Conversations using the same local server outside delegation (where the session model is selected directly as `local-qwen4`) and Kanban tasks do not acquire a lease. While that conversation is idle between responses, the server may appear free and accept a delegation; the two requests then wait their turn inside the server. (2) Checking and writing the lease file is not atomic across processes, so if Desktop and gateway acquire local at the same moment, both may rarely enter. Concurrent requests may slow down; safe results are not guaranteed.
+There are cases the lease cannot prevent. (1) Conversations using the same local server outside delegation (where the session model is selected directly as `local-glimmer`) and Kanban tasks do not acquire a lease. While that conversation is idle between responses, the server may appear free and accept a delegation; the two requests then wait their turn inside the server. (2) Checking and writing the lease file is not atomic across processes, so if Desktop and gateway acquire local at the same moment, both may rarely enter. Concurrent requests may slow down; safe results are not guaranteed.
 
 When migrating from 0.9.x, remove `local_models`, `local_switch`, and `local_idle_revert_s`, and set `local_alias` to the alias of the actual server model. The old tags `#sub:glm53` and `#sub:flash` no longer match the current `local_alias` and are rejected.
 
@@ -114,11 +118,11 @@ Use `#` tags to bypass Jev's decision and work with a user-selected model. Witho
 | Target | Format | Example |
 |---|---|---|
 | Main conversation (this turn) | `#이름` | `#gpt-6-sol 이 설계 검토해줘` |
-| Subagent delegation (delegate_task) | `#sub:이름` | `#sub:qwen4 테스트 작성하고 실행해줘` |
+| Subagent delegation (delegate_task) | `#sub:이름` | `#sub:glimmer 테스트 작성하고 실행해줘` |
 
 **Recognized names**
 - Main: Cloud model names on the allowlist. Use the final part of the model name (`gpt-6-sol`) or the full `provider/model`. If two models share a short name, that name is not used.
-- Subagent: The cloud names above, or the name with the `local-` prefix removed from `local_alias` (`local-qwen4` → `qwen4`).
+- Subagent: The cloud names above, or the name with the `local-` prefix removed from `local_alias` (`local-glimmer` → `glimmer`).
 
 **Behavior**
 - Main: With a tag, this turn runs on that model without asking Jev. The label is `⚙️ <모델> · 수동 #<이름>`.
@@ -260,6 +264,7 @@ If `provider`, `model`, and `api_mode` in the output differ from their initial v
 ## Changelog
 | Version | Changes |
 |---|---|
+| 0.17.0 | Recommend `L` (local first) through medium-complexity implementation with a fixed design, edit scope, acceptance criteria, and tests. `A` is automatic selection; the tier values and local guards are unchanged. Update Korean and English operational examples to Glimmer. |
 | 0.16.0 | Pickers (allowed models, excluded projects, model pins) render inside the chat again: Hermes desktop now shows HTML outside the working folder only as a file card, so picker files are written to `.jev-router/` (auto git-ignored) in the conversation's working folder. The Save button shows the delivery result (sent ✓ / re-enabled on failure; a notice in the side preview pane) |
 | 0.15.0 | Local delegation "parent model designs and reviews, local implements" structure: exclude automatic local assignment without a `Test command:` line, update Jev local guidance (remove "slow") and configure `local_note` measurements, record local delegation completion (`kind=local_done`: child status, time, observed write targets) and aggregate reports, add task card, direct verification, and escalation after one local retry to delegation guidance (guidance, not automatic verification). Pilot: 12 tasks (11/12 first attempt, 12/12 after retry) |
 | 0.14.0 | Add project model pin selection screen (all local `model_aliases` + allowed models). Pinned projects use only that model for main and subagents (Jev, tags, quota, local alias ignored; no delegation fallback), and local pins also switch main conversation to that endpoint. For exclusion vs pin, later save wins. Update docs: local example to Qwen4 (Splash), remove `/delegation` instructions (not in current Hermes), document local concurrent request handling and limitations |

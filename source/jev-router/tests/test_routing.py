@@ -613,8 +613,17 @@ class LocalTest(Base):
             self.route(goal="write tests #sub:glm53")
         self.assertEqual(self.asked, [])
 
+    def test_tier_guidance_includes_medium_implementation_without_new_tier(self):
+        tier = plugin._make_backend().task_parameters({})["jev_tier"]
+        self.assertEqual(tier["enum"], ["L", "A", "F"])
+        self.assertIn("low- to medium-complexity implementation", tier["description"])
+        self.assertIn("Test command:", tier["description"])
+
     def test_tier_l_goes_local_and_holds_one_slot_until_stop(self):
-        r = self.route("L")
+        goal = "Implement the specified CSV summary through parser, report, CLI and tests."
+        r = self.route("L", goal=goal, context="Files you may change: parser.py, report.py, cli.py, test_cli.py\n"
+                                              "Interface: summary FILE --month YYYY-MM\n"
+                                              "Test command: python3 -m unittest test_cli")
         self.assertEqual((r["provider"], r["model"], r["base_url"]), ("custom", "glm-5.3-flash",
                                                                       "http://127.0.0.1:8080/v1"))
         self.assertEqual(self.asked, [])  # no Jev call
@@ -623,7 +632,7 @@ class LocalTest(Base):
         self.assertEqual(r2["model"], "claude-haiku-5-5")
         self.assertIn("로컬 불가(다른 위임 처리 중)", r2["label"])
         self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
-        plugin.on_subagent_start(child_goal="write tests", child_session_id="c1")
+        plugin.on_subagent_start(child_goal=goal, child_session_id="c1")
         plugin.on_subagent_stop(child_session_id="other")
         self.assertTrue(plugin._lease_active())
         plugin.on_subagent_stop(child_session_id="c1")
@@ -656,7 +665,9 @@ class LocalTest(Base):
         plugin._ctx = Ctx(local_alias="local-flash", local_media_lock=str(self.lock), local_note="own test 27/27")
         self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
         self.route()
-        self.assertTrue(self.asked[0][1]["model"]["criteria"][self.LOCAL].endswith("| own test 27/27"))
+        option = self.asked[0][1]["model"]["criteria"][self.LOCAL]
+        self.assertIn("낮음~중간 난이도 구현", option)
+        self.assertTrue(option.endswith("| own test 27/27"))
 
     def test_tier_f_never_local_even_when_quota_low(self):
         self.quota(anthropic=90, openai_codex=95)

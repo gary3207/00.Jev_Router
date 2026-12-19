@@ -603,12 +603,13 @@ def _make_backend():
                 "Only when the user named a cloud model for this task: its allowed id 'provider/model'. "
                 "Omit it to let Jev choose.")},
                 "jev_tier": {"type": "string", "enum": ["L", "A", "F"], "description": (
-                    "Set only when YOU designed this work and will verify it. L: you already decided the design; the "
-                    "context names the files it may change, the interfaces/signatures and a line 'Test command: "
-                    "<cmd>' (tests you wrote or existing ones), about 3 files / 300 lines -> local model. F: design, "
-                    "ambiguous spec, finding a root cause, security/auth/crypto, DB migration, destructive ops, "
-                    "concurrency, 5+ files, user-facing Korean docs -> frontier. A or omitted: Jev decides. Without "
-                    "a 'Test command:' line no task is routed to the local model automatically.")}}
+                    "L (local first): use for low- to medium-complexity implementation, including multi-file work, "
+                    "when YOU fixed the design and will verify it. Name the exact editable files, interfaces and "
+                    "acceptance criteria in context, with a 'Test command: <cmd>' line. Keep the scope reviewable "
+                    "(typically up to 4 files); split larger work into independent cards or use F. F (frontier): "
+                    "unresolved design, ambiguous spec, root-cause analysis, security/auth/crypto, DB migrations, "
+                    "destructive ops, concurrency, or user-facing Korean docs. A or omitted: Jev decides; "
+                    "not a difficulty level. Without a 'Test command:' line no task is routed locally automatically.")}}
 
         def description(self, config):
             return ("Jev routes every task: it picks the model and reasoning effort from the user's allowed models "
