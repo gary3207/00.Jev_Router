@@ -54,6 +54,6 @@ T04 첫 시도 실패는 Qwen4가 사용 중단 별칭을 검증하는 테스트
 
 ```text
 cd source/pilot
-/usr/bin/python3 run_pilot.py all        # 결과: source/pilot/results.jsonl, 작업 폴더: ~/.hermes/cache/scratch/jev-pilot/
+/usr/bin/python3 run_pilot.py all        # 결과: ~/.hermes/cache/scratch/jev-pilot-results.jsonl, 작업 폴더: ~/.hermes/cache/scratch/jev-pilot/
 ```
 작업 카드·숨은 테스트: `source/pilot/tasks.py`, 시작 저장소: `source/pilot/seed/`.

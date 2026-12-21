@@ -1,7 +1,7 @@
 """Stage-2 pilot runner: frontier designs (task cards + tests), Jev delegates jev_tier L to the local model,
 then this script verifies like the parent should (tests, hidden tests, scope), retries once locally, escalates to F.
 
-Usage (Mac):  python3 run_pilot.py T01 [T02 ...] | all     results -> results.jsonl, workspaces -> $PILOT_WORK
+Usage (Mac): python3 run_pilot.py T01 [T02 ...] | all. Logs and workspaces default to ~/.hermes/cache/scratch/.
 """
 import json
 import os
@@ -17,8 +17,9 @@ from tasks import COMMON_RULES, TASKS
 
 HERE = Path(__file__).resolve().parent
 SEED = HERE / "seed"
-WORK = Path(os.environ.get("PILOT_WORK", Path.home() / ".hermes/cache/scratch/jev-pilot"))
-RESULTS = HERE / "results.jsonl"
+SCRATCH = Path.home() / ".hermes/cache/scratch"
+WORK = Path(os.environ.get("PILOT_WORK", SCRATCH / "jev-pilot"))
+RESULTS = Path(os.environ.get("PILOT_RESULTS", SCRATCH / "jev-pilot-results.jsonl"))
 STATE_DB = Path.home() / ".hermes/state.db"
 PY = "/usr/bin/python3"  # the Python 3.9 the cards promise
 RUN_TIMEOUT = 2400
@@ -176,6 +177,7 @@ def run(t):
 if __name__ == "__main__":
     want = sys.argv[1:]
     WORK.mkdir(parents=True, exist_ok=True)
+    RESULTS.parent.mkdir(parents=True, exist_ok=True)
     for t in TASKS:
         if "all" in want or t["id"] in want:
             run(t)

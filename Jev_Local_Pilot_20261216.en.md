@@ -54,6 +54,6 @@ No functional bugs were found. Notes:
 
 ```text
 cd source/pilot
-/usr/bin/python3 run_pilot.py all        # 결과: source/pilot/results.jsonl, 작업 폴더: ~/.hermes/cache/scratch/jev-pilot/
+/usr/bin/python3 run_pilot.py all        # Results: ~/.hermes/cache/scratch/jev-pilot-results.jsonl; workspace: ~/.hermes/cache/scratch/jev-pilot/
 ```
 Task cards and hidden tests: `source/pilot/tasks.py`; starting repository: `source/pilot/seed/`.

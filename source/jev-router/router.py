@@ -12,7 +12,7 @@ AA_FIELDS = (("artificial_analysis_intelligence_index", "종합"), ("artificial_
              ("artificial_analysis_strategy_and_ops_index", "전략"),
              ("artificial_analysis_finance_and_accounting_index", "금융"), ("artificial_analysis_legal_index", "법률"))
 # Short labels for per-evaluation scores the user collects into aa-extra.json (AA site, personal use, on request).
-EXTRA_LABELS = {"Terminal-Bench 4.0": "TB4(에이전트코딩)", "Terminal-Bench 4.1": "TB4.1(에이전트코딩)", "SciCode": "SciCode(코딩)", "AutomationBench-AA": "자동화",
+EXTRA_LABELS = {"Terminal-Bench 4.0": "TB4(에이전트코딩)", "Terminal-Bench 4.1": "TB4.1(에이전트코딩)", "SciCode": "SciCode(코딩)", "AutomationBench-AA": "자동화(에이전트)",
                 "GDPval-AA v2.1": "GDPval", "AA-Briefcase v1.1": "Briefcase", "Humanity's Last Exam": "HLE",
                 "AA-LCR v1.1": "긴문맥", "AA-Omniscience": "지식신뢰", "GDP.pdf": "문서추론", "CritPt": "물리추론",
                 "FrontierCode-AA 2.0": "FrontierCode(코딩)", "AA-Omniscience v1.1": "지식신뢰", "HLE-Diamond": "HLE",
@@ -132,13 +132,40 @@ def local_first(tier: str, low: bool) -> str:
     return "구독 잔량 부족" if low else ""
 
 
+TABLE_EFFORTS = ("low", "medium", "high", "xhigh")  # the efforts Jev can pick (policy.EFFORTS)
+
+
+def effort_text(model: str, aa: dict, extra: dict) -> str:
+    """Every category at each effort Jev can pick ('-' = AA has no score); '' when AA has no per-effort row."""
+    rows = [((aa.get(aa_slug(model, e)) or {}).get("evaluations") or {}) for e in TABLE_EFFORTS]
+    xs = [extra.get(aa_slug(model, e)) or {} for e in TABLE_EFFORTS]
+    if not any(rows) and not any(xs):
+        return ""
+
+    def cell(v):
+        return "-" if v in (None, "") else f"{v:g}" if isinstance(v, (int, float)) else str(v).rstrip("%")
+    parts = [f"{label} " + "/".join(cell(r.get(f)) for r in rows)
+             for f, label in AA_FIELDS if any(r.get(f) is not None for r in rows)]
+    parts += [f"{EXTRA_LABELS.get(k, k)} " + "/".join(cell(x.get(k)) for x in xs)
+              for k in dict.fromkeys(k for x in xs for k in x)]
+    return "effort " + "/".join(TABLE_EFFORTS) + "별 " + ", ".join(parts)
+
+
 def options(candidates: list, aa: dict, usage: dict, effort: str, extra: dict = None) -> dict:
     """Jev choice options {provider/model: one-line facts}; aa/extra keyed by AA slug, usage by provider."""
     extra = extra or {}
     out = {}
     for c in candidates:
         slug = aa_slug(c["model"], effort)
-        out[key(c)] = f"{bench_text(aa.get(slug), extra.get(slug))} | {quota_text(usage.get(c['provider']))}"
+        table = effort_text(c["model"], aa, extra)
+        if table:
+            row = aa.get(slug) or {}
+            name = re.sub(r" \([^)]*\)$", "", row.get("name") or "site")
+            p = price(c["model"], aa, effort)
+            bench = f"AA[{name}] {table}" + (f" | ${p[0]:g}/${p[1]:g}/Mtok" if p else "")
+        else:
+            bench = bench_text(aa.get(slug), extra.get(slug))
+        out[key(c)] = f"{bench} | {quota_text(usage.get(c['provider']))}"
     return out
 
 

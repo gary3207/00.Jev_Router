@@ -5,3 +5,6 @@ reports/
 source/.graphify-cache/
 # AA comparison-page dumps (personal-use data, not for a public repo)
 source/aa_refresh/aa/
+# Local pilot traces can contain session IDs and machine paths.
+source/pilot/results.jsonl
+source/pilot/results-*.jsonl

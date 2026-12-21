@@ -3,9 +3,11 @@ import io
 import json
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
+from contextvars import ContextVar, copy_context
 from pathlib import Path
 from unittest.mock import patch
 
@@ -791,6 +793,36 @@ class ReportTest(unittest.TestCase):
 
 
 class SwitchCostTest(unittest.TestCase):
+    def test_image_cost_rebound_after_hooks_switch_model(self):
+        agent = types.SimpleNamespace(model="claude-opus-5-5")
+        cost = ContextVar("test_image_cost", default=10113)
+        bound = []
+
+        def bind(a):
+            cost.set({"claude-opus-5-5": 10113, "Muse-Glimmer-1.5-Heretic": 1500}[a.model])
+            bound.append(cost.get())
+
+        def collect(a, **kw):
+            def hook():
+                a.model = "Muse-Glimmer-1.5-Heretic"
+                bind(a)
+
+            worker = threading.Thread(target=copy_context().run, args=(hook,))
+            worker.start()
+            worker.join()
+            self.assertEqual(cost.get(), 10113)
+            return "ctx"
+
+        tc = types.SimpleNamespace(_collect_pre_llm_call_context=collect)
+        itc = types.SimpleNamespace(bind_image_token_cost=bind)
+        with patch.dict(sys.modules, {"agent.turn_context": tc, "agent.image_token_cost": itc}), \
+                patch.object(sys.modules["agent"], "turn_context", tc, create=True):
+            plugin._rebind_image_cost_after_hooks()
+            plugin._rebind_image_cost_after_hooks()  # plugin reload must not wrap twice
+            self.assertEqual(tc._collect_pre_llm_call_context(agent, turn_id="t"), "ctx")
+        self.assertEqual(cost.get(), 1500)
+        self.assertEqual(bound, [1500, 1500])
+
     def test_switch_loses_cache_and_cache_write_costs_more(self):
         rows = [
             {"kind": "turn", "session": "x", "call": 1, "applied": "claude-opus-5-5", "provider": "anthropic",

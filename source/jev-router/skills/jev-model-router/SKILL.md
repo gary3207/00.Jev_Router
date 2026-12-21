@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.17.0
+version: 0.18.0
 author: gary3207
 license: MIT
 ---
@@ -70,18 +70,18 @@ The free AA API has no coding or agentic index for most models. The user keeps p
 (Terminal-Bench, SciCode, GDPval, ...) in `$HERMES_HOME/jev-router/aa-extra.json`, and Jev's option lines include
 them. This file is personal, non-commercial data and is never collected automatically. Refresh it only when the
 user asks, for example because models changed or new scores are needed:
-1. Make sure Aside works (`aside --version`). Use `aside repl` (no Aside model needed); `aside exec` is slow on
-   these chart-heavy pages.
-2. Open AA comparison pages for pairs of the allowed models at the current effort:
-   `https://artificialanalysis.ai/models/comparisons/<slugA>-vs-<slugB>`, where slugs come from `aa_slug`, e.g.
-   `gpt-6-1-sol-medium`. Read `table tr` cells. Map columns by the header model names, not by URL order: the site
-   reorders them. Since 2026-11 one page lists every effort of both families, so base slugs (`gpt-6-2-sol-vs-
-   claude-fable-5-2`) are enough; models AA marks deprecated return 404 there. Poll for `table tr` (up to ~30 s)
-   instead of one fixed sleep. `source/aa_refresh/` (fetch_compare.sh → build_extra.py → write_extra.py) does
-   this; write_extra.py backs up the old file and keeps deprecated models' old values tagged with their date.
-3. Write `{"source", "fetched", "effort", "scores": {slug: {"Terminal-Bench 4.0": "53%", ...}}}` with the
-   displayed strings. Cross-check one model that appears on two pages. Close the AA tabs you opened.
-4. Tell the user the fetch date and any values marked "Under review".
+1. Run `python3 source/aa_refresh/fetch_leaderboard.py` from the project root (no browser needed). It reads the AA
+   leaderboard page's embedded model x effort rows and writes FrontierCode 2.0 (코딩), Terminal-Bench 4.1
+   (에이전트코딩) and AutomationBench (자동화/에이전트) per effort slug (`-low` … `-xhigh`, bare = max or best). The script
+   uses `$HERMES_HOME` when set (otherwise `~/.hermes`), accepts an explicit `aa-extra.json` path, and backs up the
+   old file. It updates the fetched evaluations without dropping other scores. AA publishes no coding/agentic
+   index (null in the API).
+2. Models measured only below Max (local open-weight, usually Xhigh) also get their best row under the base slug,
+   tagged `측정 effort`.
+3. Tell the user the fetch date. Option lines show every category at effort low/medium/high/xhigh, and Jev is told
+   to judge by the category that matches the work.
+4. Fallback if the page layout changes (`initialModels not found`): the older Aside comparison-page pipeline
+   (`fetch_compare.sh` → `build_extra.py` → `write_extra.py`, one effort per run).
 
 ## Delegating
 

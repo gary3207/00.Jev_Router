@@ -216,9 +216,9 @@ hermes cron create "0 21 * * *" --name jev-report --no-agent --script jev_report
 ## Jev에게 보내는 정보
 - **선택지**: 허용 모델 하나가 선택지 하나이며, 다음과 같은 설명이 한 줄로 붙습니다.
   ```
-  anthropic/claude-opus-5-5: AA[Claude Opus 5.5 (Medium…)] 종합 51.2, 엔지니어링 53.7 | $4/$20/Mtok | 잔량 Current session 32% 남음
+  anthropic/claude-opus-5-5: AA[Claude Opus 5.5] effort low/medium/high/xhigh별 종합 -/51.2/-/-, 엔지니어링 -/53.7/-/- | $4/$20/Mtok | 잔량 Current session 32% 남음
   ```
-  메인 턴에서는 약한 모델부터 강한 모델 순으로 나열합니다.
+  메인 턴에서는 약한 모델부터 강한 모델 순으로 나열합니다. AA가 해당 effort의 점수를 공개하지 않았으면 `-`로 표시합니다. Jev는 종합 점수만 보지 않고, 코딩·디버깅에는 코딩·엔지니어링, 도구 자동화에는 자동화처럼 작업에 맞는 평가 항목을 비교합니다.
 - **메인 턴**: 사용자 메시지(최대 2000자)와 직전 사용자 메시지 2개를 보냅니다(`/jev context off`로 끌 수 있음). 어시스턴트 응답, 도구 결과, 파일 내용은 보내지 않습니다. 질문은 다음 4가지입니다.
   - 모델 선택(choice)
   - effort 점수(score)
@@ -229,7 +229,7 @@ hermes cron create "0 21 * * *" --name jev-report --no-agent --script jev_report
   - AA 벤치마크는 24시간, 잔량(`hermes usage --json`)은 5분 동안 캐시합니다.
   - 캐시가 만료되면 이전 값을 먼저 쓰고, 새 값은 백그라운드에서 가져옵니다.
   - 허용 모델을 저장할 때(선택 창, `/jev model`) 새로 고른 모델(로컬 포함)의 AA 점수가 캐시에 없으면, 24시간을 기다리지 않고 바로 다시 받아옵니다. 결과는 저장 응답에 표시됩니다.
-  - 평가별 점수(`aa-extra.json`)는 사용자가 요청할 때만 수집합니다. 절차는 Skill에 있습니다.
+  - 평가별 점수(`aa-extra.json`)는 자동 수집하지 않습니다. 요청 시 저장소 루트에서 `python3 source/aa_refresh/fetch_leaderboard.py`로 FrontierCode 2.0, Terminal-Bench 4.1, AutomationBench 점수를 갱신할 수 있습니다. 기존 파일은 백업하며, 수집 절차와 대체 경로는 [번들 스킬](source/jev-router/skills/jev-model-router/SKILL.md#extra-per-evaluation-scores-refresh-only-when-the-user-asks)을 참고하세요.
 - **effort 적용 방식**
   - Codex(`openai-codex`, Responses API): `reasoning.effort`
   - Anthropic: adaptive thinking이면 `output_config.effort`, budget 방식이면 `budget_tokens`. thinking을 지원하지 않는 haiku(5.5 미만)는 thinking을 끕니다. `max_tokens`는 바꾼 모델의 상한으로 줄입니다.
@@ -252,7 +252,7 @@ provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만�
 ## 제약과 위험
 - **메인 턴의 provider 전환은 Hermes 비공개 내부에 의존합니다.** 자세한 내용과 복귀 경로는 [메인 턴의 provider 전환](#메인-턴의-provider-전환-060)을 보세요.
 - **모델을 바꾸면 prompt cache가 다시 만들어집니다.** 이어가는 말에서 모델을 유지하는 규칙은 이 비용을 줄이려는 장치입니다. 리포트는 이 손실을 비용에 포함합니다.
-- **메인 턴 모델 전환은 문맥 한도를 확인하지 않습니다.** 로컬 위임의 사전 문맥 확인과는 별개입니다.
+- **메인 턴 모델 전환은 문맥 한도를 확인하지 않습니다.** 전환 직후 첨부 이미지의 장당 토큰 추정치는 새 모델 기준으로 다시 설정하지만, 요청이 문맥 한도에 들어간다고 보장하지는 않습니다. 이 보정은 Hermes 내부 훅 함수를 런타임에 감싸며, 해당 함수가 없으면 건너뜁니다. Hermes 본체 파일은 수정하지 않지만, `hermes plugins validate`의 카탈로그용 `no core override` 검사는 통과하지 않습니다.
 - **세션 기록과 실제 모델이 다를 수 있습니다.** Hermes 세션 기록에는 세션 모델이 남습니다. 실제로 쓴 모델은 `usage.jsonl`과 표시줄로 확인합니다.
 - **AA 점수가 없으면 메인 턴을 라우팅하지 않습니다.** 메인 턴 후보(세션 모델 포함) 중 AA 점수가 없는 모델이 있으면 표시줄에 사유를 남기고 넘어갑니다.
 - **비공개 Hermes 함수를 씁니다.** `list_authenticated_providers`(모델 목록과 저장 시 검증), `_get_anthropic_max_output`, `_is_pre_thinking_haiku`(Anthropic 요청 조정), `hermes_cli.model_switch.switch_model`·`agent.switch_model`(provider 전환)입니다. validate에서 경고가 나오고, Hermes가 업데이트되면 깨질 수 있습니다. 깨지더라도 Anthropic 쪽 두 함수는 안전한 기본값으로 대체됩니다.
@@ -263,6 +263,7 @@ provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만�
 ## 변경 이력
 | 버전 | 내용 |
 |---|---|
+| 0.18.0 | 메인 턴 모델 전환 뒤 첨부 이미지 토큰 추정치 보정. 작업에 맞는 평가 항목의 effort별 점수로 모델을 비교하고, AA 리더보드 점수 수집 도구 추가. Glimmer 위임 시험 보고서와 2단계 재현 코드 포함. |
 | 0.17.0 | 설계·수정 범위·합격 기준·테스트가 확정된 중간 난이도 구현까지 `L`(로컬 우선) 권장. `A`는 자동 선택이며 등급과 로컬 보호 조건은 기존과 동일. 한·영 운영 예시를 Glimmer로 갱신. |
 | 0.16.0 | 선택 창(허용 모델·제외 프로젝트·모델 고정)이 다시 채팅 안에 뜨도록 수정: Hermes 데스크톱이 작업 폴더 밖 HTML을 파일 카드로만 보여 주게 바뀌어, 선택 창 파일을 대화 작업 폴더의 `.jev-router/`(자동 Git 무시)에 생성. 저장 버튼이 전송 결과를 표시(전송됨 ✓ / 실패 시 다시 저장 가능, 옆 미리보기 창에서는 안내) |
 | 0.15.0 | 로컬 위임 "상위 모델 설계·검수, 로컬 구현" 구조: `Test command:` 줄이 없으면 로컬 자동 배정 제외, Jev 로컬 안내 문구 갱신("느림" 삭제)과 `local_note` 실측 설정, 로컬 위임 종료 기록(`kind=local_done`: 자식 상태·시간·관측된 쓰기 대상)과 리포트 집계, 위임 지침에 작업 카드·직접 검증·로컬 1회 재시도 후 승격 추가(자동 검증은 아님). 시범 운영 12건(첫 시도 11/12, 재시도 후 12/12) |

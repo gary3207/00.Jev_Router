@@ -90,6 +90,8 @@ def _widget_path(name: str, session_id: str = "") -> Path:
             return d / name
         except OSError:
             logger.warning("jev-router: cannot write widget into %s; using profile dir", d, exc_info=True)
+    else:
+        logger.warning("jev-router: no session cwd (session_id=%r, cwd=%r); %s shows as a card only", session_id, cwd, name)
     return _home() / name
 
 
@@ -1210,9 +1212,36 @@ def jev_command(raw_args: str = "", session_id: str = "", session_key: str = "",
 
 # ── registration ──────────────────────────────────────────────────────────────
 
+def _rebind_image_cost_after_hooks() -> None:
+    """Hermes binds the per-image token price before pre_llm_call, and hooks run on a copied context, so a model
+    switched there keeps the old model's price (Opus ~10k/image vs local 1.5k) and preflight compression misfires.
+    Re-bind on the turn thread right after the hooks. shortcut: wraps a private Hermes function and does nothing if
+    it is renamed; drop when Hermes re-binds after pre_llm_call itself."""
+    try:
+        from agent import turn_context as tc
+        from agent.image_token_cost import bind_image_token_cost
+    except Exception:
+        return
+    orig = getattr(tc, "_collect_pre_llm_call_context", None)
+    if orig is None or getattr(orig, "_jev_rebind", False):
+        return
+
+    def wrapped(agent, *args, **kwargs):
+        result = orig(agent, *args, **kwargs)
+        try:
+            bind_image_token_cost(agent)
+        except Exception as exc:
+            logger.debug("jev-router: image cost re-bind failed: %s", exc)
+        return result
+
+    wrapped._jev_rebind = True
+    tc._collect_pre_llm_call_context = wrapped
+
+
 def register(ctx):
     global _ctx
     _ctx = ctx
+    _rebind_image_cost_after_hooks()
     root = Path(__file__).parent
     ctx.register_tool(name="jev_router_models", toolset="jev_router", schema=MODELS_SCHEMA, handler=_models)
     ctx.register_hook("pre_llm_call", on_pre_llm_call)

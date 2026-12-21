@@ -41,7 +41,8 @@ class RouterTest(unittest.TestCase):
                  {"provider": "copilot", "model": "unknown-x"}]
         o = router.options(cands, AA, USAGE, "medium")
         self.assertEqual(list(o), ["anthropic/claude-opus-5-5", "openai-codex/gpt-6.1-sol", "copilot/unknown-x"])
-        self.assertIn("종합 51.2, 엔지니어링 53.7 | $4/$20/Mtok", o["anthropic/claude-opus-5-5"])
+        self.assertIn("AA[Claude Opus 5.5] effort low/medium/high/xhigh별 종합 -/51.2/-/-, 엔지니어링 -/53.7/-/- "
+                      "| $4/$20/Mtok", o["anthropic/claude-opus-5-5"])
         self.assertNotIn("코딩", o["anthropic/claude-opus-5-5"])  # null scores are omitted
         self.assertIn("Current session 32% 남음, Current week 87% 남음", o["anthropic/claude-opus-5-5"])
         self.assertIn("잔량 정보 없음", o["openai-codex/gpt-6.1-sol"])
@@ -62,10 +63,21 @@ class RouterTest(unittest.TestCase):
                  "only-site-medium": {"SciCode": "50%"}}
         cands = [{"provider": "anthropic", "model": "claude-opus-5-5"}, {"provider": "x", "model": "only-site"}]
         o = router.options(cands, AA, USAGE, "medium", extra)
-        self.assertIn("엔지니어링 53.7, TB4(에이전트코딩) 53%, NewEval 7 | $4/$20/Mtok", o["anthropic/claude-opus-5-5"])
-        self.assertTrue(o["x/only-site"].startswith("AA[site] SciCode(코딩) 50%"))
+        self.assertIn("엔지니어링 -/53.7/-/-, TB4(에이전트코딩) -/53/-/-, NewEval -/7/-/- | $4/$20/Mtok",
+                      o["anthropic/claude-opus-5-5"])
+        self.assertTrue(o["x/only-site"].startswith("AA[site] effort low/medium/high/xhigh별 SciCode(코딩) -/50/-/-"))
         self.assertEqual(router.options(cands[:1], AA, USAGE, "medium"),
                          {"anthropic/claude-opus-5-5": router.options(cands[:1], AA, USAGE, "medium", {})["anthropic/claude-opus-5-5"]})
+
+    def test_options_list_every_effort_in_order(self):
+        aa = {"m-low": {"name": "M (Low)", "evaluations": {"artificial_analysis_intelligence_index": 30}},
+              "m-xhigh": {"name": "M (Xhigh)", "evaluations": {"artificial_analysis_intelligence_index": 59,
+                                                              "artificial_analysis_legal_index": 50}}}
+        extra = {"m-high": {"FrontierCode-AA 2.0": "45.0%"}}
+        o = router.options([{"provider": "p", "model": "m"}], aa, {}, "xhigh", extra)["p/m"]
+        self.assertTrue(o.startswith("AA[M] effort low/medium/high/xhigh별 종합 30/-/-/59, 법률 -/-/-/50, "
+                                     "FrontierCode(코딩) -/-/45.0/-"), o)
+        self.assertNotIn("%", o.split("|")[0])
 
     def test_validate(self):
         avail = {"a": ["m1"], "b": ["m2"]}

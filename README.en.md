@@ -217,9 +217,9 @@ The report is output even on days without routing records, so no output may indi
 ## Information sent to Jev
 - **Options**: Each allowed model is one option, with a one-line description like this:
   ```
-  anthropic/claude-opus-5-5: AA[Claude Opus 5.5 (Medium…)] 종합 51.2, 엔지니어링 53.7 | $4/$20/Mtok | 잔량 Current session 32% 남음
+  anthropic/claude-opus-5-5: AA[Claude Opus 5.5] effort low/medium/high/xhigh별 종합 -/51.2/-/-, 엔지니어링 -/53.7/-/- | $4/$20/Mtok | 잔량 Current session 32% 남음
   ```
-  For main turns, options are listed from weakest to strongest.
+  For main turns, options are listed from weakest to strongest. A `-` means AA has no score for that effort. Jev compares benchmarks suited to the task (such as coding and engineering for fixes, or automation for tool workflows), not just the overall score.
 - **Main turn**: Sends the user message (up to 2000 characters) and the two preceding user messages (can be disabled with `/jev context off`). Assistant responses, tool results, and file contents are not sent. There are four questions:
   - Model selection (choice)
   - Effort score (score)
@@ -230,7 +230,7 @@ The report is output even on days without routing records, so no output may indi
   - AA benchmarks are cached for 24 hours and quota (`hermes usage --json`) for 5 minutes.
   - When the cache expires, the old value is used first and a fresh value is fetched in the background.
   - When saving allowed models (selection screen, `/jev model`), if the AA score for a newly selected model (including local) is not cached, it is fetched again immediately without waiting 24 hours. The result appears in the save response.
-  - Per-evaluation scores (`aa-extra.json`) are collected only on user request. The procedure is in the Skill.
+  - Per-evaluation scores (`aa-extra.json`) are not collected automatically. On request, run `python3 source/aa_refresh/fetch_leaderboard.py` from the repository root to refresh FrontierCode 2.0, Terminal-Bench 4.1, and AutomationBench. The script backs up the existing file. See the [bundled skill](source/jev-router/skills/jev-model-router/SKILL.md#extra-per-evaluation-scores-refresh-only-when-the-user-asks) for the procedure and fallback.
 - **How effort is applied**
   - Codex (`openai-codex`, Responses API): `reasoning.effort`
   - Anthropic: `output_config.effort` for adaptive thinking, `budget_tokens` for the budget method. Thinking is disabled for haiku versions that do not support it (below 5.5). `max_tokens` is reduced to the switched model's limit.
@@ -253,7 +253,7 @@ If `provider`, `model`, and `api_mode` in the output differ from their initial v
 ## Limitations and risks
 - **Main-turn provider switching depends on private Hermes internals.** See [main-turn provider switching](#메인-턴의-provider-전환-060) for details and the fallback path.
 - **Changing models rebuilds the prompt cache.** The rule retaining the model for continuations is intended to reduce this cost. Reports include this loss in costs.
-- **Main-turn model switching does not check context limits.** This is separate from the pre-delegation context check for local delegation.
+- **Main-turn model switching does not check context limits.** After a switch, Jev rebinds the per-image token estimate to the new model, but this does not guarantee that the request fits. The fix wraps a private Hermes hook at runtime and is skipped when that function is absent. It does not edit Hermes source files, but it fails the catalog’s `no core override` check in `hermes plugins validate`.
 - **Session history and the actual model may differ.** Hermes session history retains the session model. Check `usage.jsonl` and the status line for the model actually used.
 - **Main turns are not routed without AA scores.** If any main-turn candidate (including the session model) lacks an AA score, routing is skipped and the status line gives the reason.
 - **Private Hermes functions are used.** These are `list_authenticated_providers` (model listing and save-time validation), `_get_anthropic_max_output`, `_is_pre_thinking_haiku` (Anthropic request adjustment), and `hermes_cli.model_switch.switch_model` and `agent.switch_model` (provider switching). Validation emits warnings, and Hermes updates may break them. If broken, the two Anthropic functions are replaced with safe defaults.
@@ -264,6 +264,7 @@ If `provider`, `model`, and `api_mode` in the output differ from their initial v
 ## Changelog
 | Version | Changes |
 |---|---|
+| 0.18.0 | Rebind image token estimates after main-turn model switches. Compare task-relevant benchmark scores across effort levels and add an AA leaderboard refresh tool. Include Glimmer pilot reports and the stage-two reproduction code. |
 | 0.17.0 | Recommend `L` (local first) through medium-complexity implementation with a fixed design, edit scope, acceptance criteria, and tests. `A` is automatic selection; the tier values and local guards are unchanged. Update Korean and English operational examples to Glimmer. |
 | 0.16.0 | Pickers (allowed models, excluded projects, model pins) render inside the chat again: Hermes desktop now shows HTML outside the working folder only as a file card, so picker files are written to `.jev-router/` (auto git-ignored) in the conversation's working folder. The Save button shows the delivery result (sent ✓ / re-enabled on failure; a notice in the side preview pane) |
 | 0.15.0 | Local delegation "parent model designs and reviews, local implements" structure: exclude automatic local assignment without a `Test command:` line, update Jev local guidance (remove "slow") and configure `local_note` measurements, record local delegation completion (`kind=local_done`: child status, time, observed write targets) and aggregate reports, add task card, direct verification, and escalation after one local retry to delegation guidance (guidance, not automatic verification). Pilot: 12 tasks (11/12 first attempt, 12/12 after retry) |
