@@ -1,5 +1,5 @@
 """Stage-2 pilot runner: frontier designs (task cards + tests), Jev delegates jev_tier L to the local model,
-then this script verifies like the parent should (tests, hidden tests, scope), retries once locally, escalates to F.
+then this script verifies like the parent should (tests, hidden tests, scope), retries once locally, then uses A. This historical benchmark is not the production retry policy.
 
 Usage (Mac): python3 run_pilot.py T01 [T02 ...] | all. Logs and workspaces default to ~/.hermes/cache/scratch/.
 """
@@ -160,7 +160,7 @@ def run(t):
         attempts.append(a)
     if not attempts[-1]["verify"]["pass"]:  # escalate: revert local edits, frontier redoes it
         sh("git reset -q --hard && git clean -qfd", ws)
-        a = relay(t, ws, "F")
+        a = relay(t, ws, "A")
         a["verify"] = verify(t, ws)
         attempts.append(a)
     row = {"ts": round(time.time()), "id": t["id"], "level": t["level"], "title": t["title"],

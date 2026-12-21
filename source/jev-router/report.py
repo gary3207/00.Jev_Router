@@ -42,7 +42,7 @@ def load(path: Path, since) -> list:
             r = json.loads(line)
         except ValueError:
             continue
-        if since is None or (r.get("ts") or 0) >= since:
+        if isinstance(r, dict) and (since is None or (r.get("ts") or 0) >= since):
             rows.append(r)
     return sorted(rows, key=lambda r: r.get("ts") or 0)
 
@@ -51,19 +51,30 @@ def summarize(rows: list) -> dict:
     s = {"calls": 0, "turns": 0, "by_model": {}, "switches": 0, "switch_turns": 0, "switch_loss": 0.0,
          "actual": 0.0, "baseline": 0.0, "jev": 0.0,
          "prompt": 0, "cache": 0, "jev_ms": [], "down": [0, 0.0, 0.0], "up": [0, 0.0, 0.0], "unrouted": 0,
-         "unpriced": 0, "tasks": 0, "task_models": {}, "task_fail": 0, "local_done": {}}
-    prev_prompt, prev_key = {}, {}
+         "unpriced": 0, "tasks": 0, "task_models": {}, "task_fail": 0, "local_done": {}, "tier_l": 0,
+         "first_local": 0, "first_reviewed": 0, "first_passed": 0, "legacy_local": 0}
+    prev_prompt, prev_key, verdicts, first_local = {}, {}, {}, []
     for r in rows:
+        if r.get("kind") == "task_verdict":
+            verdicts[r["attempt_id"]] = r.get("disposition", r.get("passed"))
+            continue
         if r.get("kind") == "local_done":
             st = str(r.get("status") or "?")
             s["local_done"][st] = s["local_done"].get(st, 0) + 1
             continue
         if r.get("kind") == "task":
             s["tasks"] += 1
+            is_l = r.get("tier") == "L" or r.get("local") == "L 등급"  # older rows only recorded successful L routing
+            s["tier_l"] += is_l
+            if is_l and r.get("local") and not r.get("retry_of"):
+                if attempt_id := r.get("attempt_id"):
+                    first_local.append(attempt_id)
+                else:
+                    s["legacy_local"] += 1  # historical rows cannot distinguish first attempts from retries
             if r.get("error"):
                 s["task_fail"] += 1
-            else:
-                s["task_models"][r["model"]] = s["task_models"].get(r["model"], 0) + 1
+            if model := r.get("model"):
+                s["task_models"][model] = s["task_models"].get(model, 0) + 1
             s["jev"] += (r.get("jev_tokens") or 0) * JEV_PER_M / 1e6
             continue
         sess = str(r.get("session") or "")
@@ -113,7 +124,24 @@ def summarize(rows: list) -> dict:
         elif pt:
             s["unpriced"] += 1
         prev_prompt[sess] = pt
+    first_verdicts = [verdicts.get(a) for a in first_local]
+    s["first_local"] = len(first_local)
+    s["first_reviewed"] = sum(type(v) is bool for v in first_verdicts)
+    s["first_passed"] = sum(v is True for v in first_verdicts)
+    s["first_resumed"] = sum(isinstance(v, str) for v in first_verdicts)
     return s
+
+
+def delegation_summary(s: dict) -> str:
+    total, tier_l = s["tasks"], s["tier_l"]
+    first, reviewed, passed = s["first_local"], s["first_reviewed"], s["first_passed"]
+    share = f"{tier_l}/{total} ({tier_l / total:.0%})" if total else "집계 없음"
+    success = f"{passed}/{reviewed} ({passed / reviewed:.0%})" if reviewed else "검증 기록 없음"
+    resumed = s["first_resumed"]
+    return (f"최근 7일 위임 시도 {total}건 · L {share}\n"
+            f"로컬 첫 시도 검증 합격 {success} · 미검증 {first - reviewed - resumed}건"
+            + (f" · 판정 없는 재개 {resumed}건" if resumed else "")
+            + (f" · 순서 미확인 이전 L 기록 {s['legacy_local']}건" if s["legacy_local"] else ""))
 
 
 def _usd(v: float) -> str:
@@ -122,9 +150,12 @@ def _usd(v: float) -> str:
 
 def render(s: dict, window: str, label: str = "") -> str:
     head = f"⚙️ Jev · {LABELS[window]}" + (f" · {label}" if label else "")
-    if not s["calls"] and not s["tasks"]:
-        return f"{head}\n라우팅된 메시지·작업이 없습니다. (리포트는 매번 출력해 cron이 살아 있음을 보여 줍니다.)"
     lines = [head]
+    if window == "7d":
+        lines.append(delegation_summary(s))
+    if not s["calls"] and not s["tasks"]:
+        lines.append("라우팅된 메시지·작업이 없습니다. (리포트는 매번 출력해 cron이 살아 있음을 보여 줍니다.)")
+        return "\n".join(lines)
     if s["calls"]:
         dist = " · ".join(f"{m.split('/', 1)[-1]} {n}" for m, n in sorted(s["by_model"].items(), key=lambda x: -x[1]))
         lines.append(f"메인 대화: {s['turns']}턴, 모델 호출 {s['calls']}회 · {dist or '라우팅 없음'}")

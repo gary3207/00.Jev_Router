@@ -1,6 +1,8 @@
 import importlib.util
 import io
 import json
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -502,6 +504,9 @@ class LocalTest(Base):
         self.open_url = http.start()
         self.addCleanup(http.stop)
         self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+        session = patch.object(plugin, "_parent_session_id", return_value="parent")
+        session.start()
+        self.addCleanup(session.stop)
 
     def llama(self, req, *, timeout):
         if isinstance(req, str):
@@ -538,7 +543,7 @@ class LocalTest(Base):
             cloud,
         ]}
         route = self.route("L", context="a b c", default=cfg)
-        self.assertEqual(route["fallback_providers"], [cloud])
+        self.assertEqual(route["fallback_providers"], [])
         self.assertEqual(len(cfg["fallback_providers"]), 3)
 
     def test_media_lock_appearing_during_tokenization_blocks_manual_route(self):
@@ -551,12 +556,15 @@ class LocalTest(Base):
             self.route(goal="#sub:flash check")
         self.assertFalse(plugin._lease_active())
 
-    def test_lease_claimed_during_jev_cannot_be_overwritten(self):
-        def pick_after_claim(*args, **kwargs):
-            plugin._write_json(plugin._lease_path(), {"goal": "first", "ts": time.time(), "child": "c1"})
-            return jev.JevResult(answers=answers({self.LOCAL: 0.9, "openai-codex/gpt-6-sol": 0.1}), usage={}, ms=0)
-        with patch.object(jev, "ask", side_effect=pick_after_claim):
-            route = self.route()
+    def test_lease_claimed_during_tokenization_cannot_be_overwritten(self):
+        def claim_after_count(req, *, timeout):
+            answer = self.llama(req, timeout=timeout)
+            if not isinstance(req, str):
+                plugin._write_json(plugin._lease_path(), {"goal": "first", "ts": time.time(), "child": "c1"})
+            return answer
+        self.open_url.side_effect = claim_after_count
+        self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
+        route = self.route("L")
         self.assertEqual(route["provider"], "openai-codex")
         self.assertIn("다른 위임 처리 중", route["label"])
         self.assertEqual(plugin._read_json(plugin._lease_path())["child"], "c1")
@@ -617,7 +625,7 @@ class LocalTest(Base):
 
     def test_tier_guidance_includes_medium_implementation_without_new_tier(self):
         tier = plugin._make_backend().task_parameters({})["jev_tier"]
-        self.assertEqual(tier["enum"], ["L", "A", "F"])
+        self.assertEqual(tier["enum"], ["L", "A"])
         self.assertIn("low- to medium-complexity implementation", tier["description"])
         self.assertIn("Test command:", tier["description"])
 
@@ -643,10 +651,9 @@ class LocalTest(Base):
     def test_auto_local_needs_a_test_command(self):
         self.quota(anthropic=90, openai_codex=95)
         self.reply = answers({self.LOCAL: 0.9, "openai-codex/gpt-6-sol": 0.1})
-        for tier in ("L", None):
-            r = self.route(tier, context="no verification given")
-            self.assertEqual(r["provider"], "openai-codex")
-            self.assertIn("로컬 불가(테스트 명령 없음)", r["label"])
+        r = self.route("L", context="no verification given")
+        self.assertEqual(r["provider"], "openai-codex")
+        self.assertIn("로컬 불가(테스트 명령 없음)", r["label"])
         self.assertTrue(all(self.LOCAL not in a[1]["model"]["criteria"] for a in self.asked))
         self.assertFalse(plugin._lease_active())
 
@@ -663,34 +670,146 @@ class LocalTest(Base):
                          ("local_done", "completed", 62, ["a.py", "b.py"]))
         self.assertEqual(rep.summarize([row])["local_done"], {"completed": 1})
 
-    def test_local_note_setting_reaches_jev_option(self):
+    def test_local_note_is_visible_without_adding_local_to_a_options(self):
         plugin._ctx = Ctx(local_alias="local-flash", local_media_lock=str(self.lock), local_note="own test 27/27")
-        self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
-        self.route()
-        option = self.asked[0][1]["model"]["criteria"][self.LOCAL]
-        self.assertIn("낮음~중간 난이도 구현", option)
-        self.assertTrue(option.endswith("| own test 27/27"))
+        options = json.loads(plugin._models({"action": "options"}))
+        self.assertEqual(options["local_note"], "own test 27/27")
+        self.assertNotIn(self.LOCAL, options["options"])
 
-    def test_tier_f_never_local_even_when_quota_low(self):
+    def test_a_and_omitted_tier_never_offer_local_even_when_quota_low(self):
         self.quota(anthropic=90, openai_codex=95)
         self.reply = answers({"anthropic/claude-haiku-5-5": 1.0})
-        r = self.route("F")
-        self.assertEqual(r["provider"], "anthropic")
-        self.assertIn("F 등급", r["label"])
-        self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
+        for tier in ("A", None):
+            self.assertEqual(self.route(tier)["provider"], "anthropic")
+        self.assertTrue(all(self.LOCAL not in a[1]["model"]["criteria"] for a in self.asked))
+        self.open_url.assert_not_called()
 
-    def test_no_tier_jev_decides_with_local_offered(self):
-        self.reply = answers({self.LOCAL: 0.7, "openai-codex/gpt-6-sol": 0.3})
-        r = self.route()
-        self.assertIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
-        self.assertEqual(r["provider"], "custom")
-        self.assertTrue(r["label"].startswith("로컬(jev 70%"))
+    def test_three_reviewed_local_failures_escalate_and_failed_cloud_is_not_reused(self):
+        backend = plugin._make_backend()
+        task = {"goal": "write tests", "context": "Test command: t", "jev_tier": "L"}
+        cloud = "anthropic/claude-haiku-5-5"
+        self.reply = answers({cloud: 1.0, "openai-codex/gpt-6-sol": 0.1})
+        config = {"provider": "anthropic", "model": "claude-haiku-5-5",
+                  "fallback_providers": [{"provider": "anthropic", "model": "claude-haiku-5-5"}]}
+        with patch.object(plugin, "_parent_session_id", return_value="parent", create=True):
+            for i in range(3):
+                route = backend.route_task(task, config)
+                self.assertEqual(route["provider"], "custom")
+                attempt = route["label"].split("Jev-ID ")[1]
+                task["jev_retry_of"] = attempt
+                with self.assertRaisesRegex(RouteError, "검증"):
+                    backend.route_task(task, config)
+                self.assertEqual(json.loads(plugin._models({"action": "task_verify", "attempt_id": attempt,
+                                                            "passed": False}, session_id="parent"))["passed"], False)
+                plugin.on_subagent_start(child_goal=task["goal"], child_session_id=str(i))
+                plugin.on_subagent_stop(child_session_id=str(i))
+            route = backend.route_task(task, config)
+            self.assertEqual(route["provider"], "anthropic")
+            self.assertIn("로컬 3회 실패", route["label"])
+            attempt = route["label"].split("Jev-ID ")[1]
+            self.assertIn("error", json.loads(plugin._models({"action": "task_verify", "attempt_id": attempt,
+                                                              "passed": False}, session_id="another-session")))
+            plugin._models({"action": "task_verify", "attempt_id": attempt, "passed": False}, session_id="parent")
+            task["jev_retry_of"] = attempt
+            self.reply = jev.JevError("timeout")
+            route = backend.route_task(task, config)
+            self.assertEqual(route["provider"], "openai-codex")
+            self.assertEqual(route["fallback_providers"], [])
+            self.assertNotIn(cloud, self.asked[-1][1]["model"]["criteria"])
+            task["jev_retry_of"] = route["label"].split("Jev-ID ")[1]
+            plugin._models({"action": "task_verify", "attempt_id": task["jev_retry_of"], "passed": False},
+                           session_id="parent")
+            with self.assertRaisesRegex(RouteError, "후보"):
+                backend.route_task(task, config)
 
-    def test_low_quota_on_every_provider_goes_local_without_jev(self):
-        self.quota(anthropic=90, openai_codex=95)
-        r = self.route()
-        self.assertEqual((r["provider"], self.asked), ("custom", []))
-        self.assertIn("구독 잔량 부족", r["label"])
+    def test_recovery_quietly_preserves_retry_history_without_a_label(self):
+        backend = plugin._make_backend()
+        task = {"goal": "recover exact task", "context": "Test command: t", "jev_tier": "L"}
+        cfg = {"provider": "anthropic", "model": "claude-haiku-5-5"}
+        self.reply = answers({"anthropic/claude-haiku-5-5": 1.0, "openai-codex/gpt-6-sol": 0.1})
+
+        def lookup(session="parent"):
+            return json.loads(plugin._models({"action": "task_attempts", "goal": task["goal"]},
+                                             session_id=session))["attempts"]
+
+        def verdict(**result):
+            attempt = lookup()[0]["attempt_id"]
+            task["jev_retry_of"] = attempt
+            self.assertEqual(json.loads(plugin._models({"action": "task_verify", "attempt_id": attempt, **result},
+                                                       session_id="parent"))["attempt_id"], attempt)
+
+        for n in range(3):
+            self.assertEqual(backend.route_task(task, cfg)["provider"], "custom")
+            self.assertEqual(lookup()[0]["local_failures"], n)
+            plugin._lease_path().unlink()
+            verdict(passed=False)
+            if n == 0:
+                with patch.object(plugin, "_write_json", side_effect=OSError("read-only lease")):
+                    with self.assertRaisesRegex(OSError, "read-only lease"):
+                        backend.route_task(task, cfg)
+                self.assertEqual(len(lookup()), 1)  # no reservation survives the lease failure
+        with self.assertRaisesRegex(RouteError, "#sub:"):
+            backend.route_task({**task, "context": "#sub:flash\nTest command: t"}, cfg)
+        self.assertEqual(len(lookup()), 3)
+        self.assertEqual(backend.route_task(task, cfg)["provider"], "anthropic")
+        verdict(disposition="not_started")
+        self.assertEqual(backend.route_task(task, cfg)["provider"], "anthropic")
+        verdict(passed=False)
+        self.assertEqual(backend.route_task(task, cfg)["provider"], "openai-codex")
+        verdict(disposition="needs_input")
+        self.assertEqual(backend.route_task({**task, "context": "Answer: blue"}, cfg)["provider"], "openai-codex")
+        self.assertEqual(lookup()[0]["local_failures"], 3)
+        self.assertEqual(lookup("unrelated"), [])
+
+    def test_attempt_lock_is_exclusive_across_processes(self):
+        code = "import sqlite3, sys; sqlite3.connect(sys.argv[1], timeout=0).execute('BEGIN IMMEDIATE')"
+        cmd = [sys.executable, "-c", code, str(plugin._home() / "attempt-lock.sqlite3")]
+        with plugin._attempt_lock():
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("database is locked", result.stderr)
+        subprocess.run(cmd, check=True, timeout=5)
+
+    def test_local_requires_a_bound_session_to_track_retries(self):
+        self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
+        with patch.object(plugin, "_parent_session_id", return_value=""):
+            route = self.route("L")
+        self.assertEqual(route["provider"], "openai-codex")
+        self.assertIn("부모 세션 식별 불가", route["label"])
+        self.open_url.assert_not_called()
+
+    def test_parent_guidance_precedes_editing_and_skips_disabled_or_pinned_routes(self):
+        with (patch.object(plugin, "_delegation_backend", return_value="jev"),
+              patch.object(plugin, "_project_route", return_value=None) as project):
+            info = {"session_id": "s1", "platform": "local"}
+            text = plugin._parent_guidance(info)
+            self.assertIn("수정하기 전에", text)
+            self.assertIn("Ponytail", text)
+            self.assertIn("Test command:", text)
+            self.assertEqual(plugin._parent_guidance({**info, "platform": "subagent"}), "")
+            project.return_value = "local:other"
+            self.assertEqual(plugin._parent_guidance(info), "")
+        with patch.object(plugin, "_delegation_backend", return_value="default"):
+            self.assertEqual(plugin._parent_guidance(info), "")
+
+    def test_jev_status_reports_seven_day_l_and_first_attempt_review(self):
+        now = time.time()
+        for row in (
+            {"kind": "task", "tier": "L", "local": "L 등급", "attempt_id": "a", "model": self.LOCAL},
+            {"kind": "task", "tier": "L", "local": "L 등급", "attempt_id": "b", "model": self.LOCAL},
+            {"kind": "task", "tier": "L", "local": "L 등급", "attempt_id": "c", "model": self.LOCAL},
+            {"kind": "task", "tier": "L", "local": "L 등급", "attempt_id": "d", "retry_of": "b", "model": self.LOCAL},
+            {"kind": "task", "tier": "A", "model": "openai-codex/gpt-6-sol"},
+            {"kind": "task_verdict", "attempt_id": "a", "passed": True},
+            {"kind": "task_verdict", "attempt_id": "b", "passed": False},
+            {"kind": "task_verdict", "attempt_id": "d", "passed": True},
+            {"kind": "task", "tier": "L", "model": self.LOCAL, "ts": now - 8 * 86400},
+        ):
+            plugin._log({"ts": now - 2 * 86400, **row})
+        output = plugin.jev_command()
+        self.assertIn("최근 7일 위임 시도 5건 · L 4/5 (80%)", output)
+        self.assertIn("로컬 첫 시도 검증 합격 1/2 (50%) · 미검증 1건", output)
+        self.assertIn("로컬 첫 시도 검증 합격 1/2 (50%)", plugin.jev_command("report 7d"))
 
     def test_busy_or_down_or_media_falls_back_to_frontier(self):
         self.reply = answers({"openai-codex/gpt-6-sol": 1.0})

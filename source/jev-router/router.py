@@ -106,30 +106,12 @@ def drop_low_quota(cands: dict, usage: dict) -> dict:
     return {k: c for k, c in cands.items() if not low(c)} or cands
 
 
-LOCAL_NOTE = ("로컬 모델: 구독 토큰 0, 한 번에 1건, 결과는 부모가 테스트로 검증. 수정할 파일·인터페이스·합격 기준·테스트 명령이 "
-              "정해진 낮음~중간 난이도 구현에 우선 고려(여러 파일 연동과 회귀 테스트 포함). "
-              "설계 미정·원인 분석·보안·인증·DB 마이그레이션·파괴적 변경·동시성은 상위 모델에 맡길 것")
 TEST_COMMAND = re.compile(r"(?i)\b(?:test command|테스트 명령)[ \t]*:[ \t]*\S")
 
 
 def has_test_command(text: str) -> bool:
     """Automatic local routing needs a 'Test command: ...' line the parent will run to verify the child."""
     return bool(TEST_COMMAND.search(text or ""))
-
-
-def all_low(usage: dict, providers) -> bool:
-    """True when every provider's quota is known and under LOW_QUOTA."""
-    left = [remaining(usage.get(p)) for p in providers]
-    return bool(left) and all(r is not None and r < LOW_QUOTA for r in left)
-
-
-def local_first(tier: str, low: bool) -> str:
-    """Why a task goes to the local model without asking Jev ('' = Jev decides). F never goes local."""
-    if tier == "F":
-        return ""
-    if tier == "L":
-        return "L 등급"
-    return "구독 잔량 부족" if low else ""
 
 
 TABLE_EFFORTS = ("low", "medium", "high", "xhigh")  # the efforts Jev can pick (policy.EFFORTS)

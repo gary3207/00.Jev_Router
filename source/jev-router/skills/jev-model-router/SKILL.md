@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.18.0
+version: 0.19.0
 author: gary3207
 license: MIT
 ---
@@ -113,33 +113,29 @@ Rules: preserve existing behavior and error handling; no new dependencies or wri
 Test command: <cmd>                      (tests you wrote first, or existing tests)
 ```
 
-1. **Tier**: use `L` (local first) for low- to medium-complexity implementation when you fixed the design and will
-   verify it. This includes multi-file work such as a specified CLI change spanning the parser, report, CLI and tests.
-   Keep the scope reviewable (typically up to 4 files; guidance, not an enforced limit). Split larger work into
-   independent cards or use `F`. Use `F` for unresolved design, ambiguous specs, root-cause analysis, security/auth/crypto,
-   DB migrations, destructive ops, concurrency, and user-facing Korean docs. `A` or omitted means Jev decides,
-   not medium difficulty. Keep independent acceptance tests out of the child’s view when possible.
-2. **No `Test command:` line = never local automatically** (label `로컬 불가(테스트 명령 없음)`), whatever the tier
-   or quota. Manual `#sub:<local>` tags and project pins are explicit choices and skip this rule. Otherwise every
-   task goes local when all subscription providers are under 20% quota; `F` never does.
+1. **Route**: use `L` for reviewable implementation, including multi-file work, when you fixed the design and will
+   verify it. Delegate such implementation before editing it yourself, except for trivial edits. Use `A` (default)
+   for open design, root-cause analysis or risky work. `A` picks from allowed cloud models only, regardless of quota.
+2. **No `Test command:` = no automatic local assignment**. Explicit `#sub:<local>` tags and project pins are exempt.
 3. The local model is skipped (label `로컬 불가(<reason>)`) while a media job holds `local_media_lock`, another
    delegated task holds the local lease, or the server is down/busy. There is no queue: an auto-routed task goes to a
-   cloud model, while `#sub:<local>` and a local pin are refused. Send at most one `L` task per batch; the rest go
-   to frontier. The lease does not cover sessions that chose the local model directly, Kanban jobs on the same
+   cloud model, while `#sub:<local>` and a local pin are refused. Send at most one `L` task per batch; the rest fall back
+   to cloud. The lease does not cover sessions that chose the local model directly, Kanban jobs on the same
    server, or two processes (Desktop and gateway) claiming at the same instant; those cases queue inside the server.
    Jev Router uses one `local_alias` and never switches or starts the server. It tokenizes the full task goal and
    context at the configured local server and reserves 8,192 tokens from the slot's context (992,000 task tokens with
-   the current 1,000,192-token Glimmer slot). A Splash server (no `/slots`) is read from `/status` as one slot. An oversized or unmeasurable task is excluded even with `L` or low quota. Files
+   the current 1,000,192-token Glimmer slot). A Splash server (no `/slots`) is read from `/status` as one slot. An oversized or unmeasurable task is excluded even with `L`. Files
    read later, tool results and accumulated history are not part of this check.
-4. **Verify and escalate**: a route label starting with `로컬` means the task was assigned locally. Never accept the
-   child's own "tests pass" report. (a) Run the test command (and your hidden tests) yourself. (b) `git status` /
-   `git diff --stat`: only the allowed files changed. Check successful tool writes when available; temporary out-of-scope
-   scripts might not appear in Git. (c) Read the diff for scope creep, swallowed errors, duplication and needless code. On a test failure re-run once with `jev_tier: L` and the failing output in context; on a second
-   failure, timeout (2 h, `delegation.child_timeout_seconds`), `NEEDS_INPUT:`, no change or edits outside the allowed
-   files, clean up only the local edits while preserving existing user changes, then re-run with `jev_tier: F` plus
-   the local attempt's notes. When the lease is linked to that child, completion writes a `kind=local_done` row in
-   `usage.jsonl` (child status, seconds, `write_file`/`patch` targets); `/jev report` counts them. Terminal edits may
-   be missing, failed writes may appear, and the status is not proof that your tests passed.
+4. **Verify and escalate**: run the test command yourself, check the allowed-file scope with `git status` and
+   `git diff` (and successful tool writes when available), and review the diff for scope, errors and duplication.
+   If the route label includes `Jev-ID`, record your verdict with `jev_router_models` (`action: task_verify`,
+   `attempt_id`, `passed: true|false`), even on success. On failure, keep user edits intact and retry the same card
+   with the failure evidence and `jev_retry_of` set to the most recent failed ID. Three local failures move the
+   task to `A`, excluding models that failed on that task from then on. No candidates left means stop. An unavailable
+   local slot is not a local failure. If the label has no ID, use `jev_router_models action=task_attempts` with the
+   exact `goal`. Record `disposition: needs_input` on a child question or `not_started` on a refusal before spawning.
+   Resume with the same goal and latest ID, adding the answer or fix to context. Neither disposition counts as a
+   failure. Do not combine retries with a `#sub:` tag or `jev_model`.
 5. After updating the plugin, restart the process that serves the conversation: the gateway for gateway-backed
    sessions, or the local desktop runtime (quit and reopen the app). A new chat in an old process won't reload it.
 
@@ -155,7 +151,8 @@ The user can name a model in the message; Jev is then not asked for that turn or
 
 ## Reports
 
-`/jev report [24h|7d|30d|all]` (user-typed) or run `python3 $HERMES_HOME/plugins/jev-router/report.py --window 7d`
+`/jev` and `/jev report 7d` show the last 7 days of logged attempts, L share and verified first-local pass rate.
+For other windows, `/jev report [24h|7d|30d|all]` (user-typed) or run `python3 $HERMES_HOME/plugins/jev-router/report.py --window 7d`
 in the terminal when the user asks how routing went. For a daily report, the user can ask you to set up the cron
 job in the plugin README (step 5): `--no-agent --script jev_report.py`, delivered to the origin chat.
 

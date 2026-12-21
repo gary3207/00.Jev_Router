@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -22,7 +23,10 @@ import time
 import urllib.request
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 
 from . import jev as jevmod
 from . import policy as pol
@@ -61,9 +65,7 @@ EXCLUDED = "exclude"  # _project_route result: skip Jev; any other non-None resu
 
 def _session_record(session_id: str = ""):
     """The calling session's persisted record (project_id, cwd), or None when it cannot be identified."""
-    if not session_id:
-        from gateway.session_context import bound_session_env
-        session_id = bound_session_env("HERMES_SESSION_ID")
+    session_id = session_id or _parent_session_id()
     if not session_id:
         return None
     from persistence_assembly import open_persistence_reader
@@ -269,14 +271,16 @@ def _available() -> dict:
     return {p["slug"]: list(p.get("models") or []) for p in list_authenticated_providers()}
 
 
-def _log(row: dict) -> None:
+def _log(row: dict) -> bool:
     try:
         path = _home() / "usage.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        return True
     except Exception as exc:
         logger.debug("jev-router: usage log write failed: %s", exc)
+        return False
 
 
 # ── main turn: hooks + llm_request middleware ─────────────────────────────────
@@ -604,14 +608,15 @@ def _make_backend():
             return {"jev_model": {"type": "string", "description": (
                 "Only when the user named a cloud model for this task: its allowed id 'provider/model'. "
                 "Omit it to let Jev choose.")},
-                "jev_tier": {"type": "string", "enum": ["L", "A", "F"], "description": (
+                "jev_tier": {"type": "string", "enum": ["L", "A"], "description": (
                     "L (local first): use for low- to medium-complexity implementation, including multi-file work, "
-                    "when YOU fixed the design and will verify it. Name the exact editable files, interfaces and "
-                    "acceptance criteria in context, with a 'Test command: <cmd>' line. Keep the scope reviewable "
-                    "(typically up to 4 files); split larger work into independent cards or use F. F (frontier): "
-                    "unresolved design, ambiguous spec, root-cause analysis, security/auth/crypto, DB migrations, "
-                    "destructive ops, concurrency, or user-facing Korean docs. A or omitted: Jev decides; "
-                    "not a difficulty level. Without a 'Test command:' line no task is routed locally automatically.")}}
+                    "when YOU fixed the design and will verify it. Give exact editable files, interfaces, acceptance "
+                    "criteria and a 'Test command: <cmd>' line in context. A (default): Jev chooses a cloud model; "
+                    "use for open design, root-cause analysis or risky work.")},
+                "jev_retry_of": {"type": "string", "description": (
+                    "Retry or resume the same goal using the latest Jev-ID from its route label or task_attempts "
+                    "after recording failure or a resume reason with task_verify. Omit jev_model and manual tags. "
+                    "The router keeps L until the third local failure, then uses A and excludes failed models on this task only.")}}
 
         def description(self, config):
             return ("Jev routes every task: it picks the model and reasoning effort from the user's allowed models "
@@ -620,13 +625,21 @@ def _make_backend():
                     "with clarify and run the task again with the answer added to its context. When a result's "
                     f"route label starts with '{LOCAL_LABEL}', verify it yourself before using it: run its test "
                     "command, check that only the allowed files changed (git status/diff), and review the diff for "
-                    "scope, error handling and duplication. On a test failure re-run it once with jev_tier L and the "
-                    f"failing output in context; on a second failure, timeout, {router.NEEDS_INPUT}, no change or "
-                    "files outside the allowed list, re-run it with jev_tier F and the local attempt's notes.")
+                    "scope, error handling and duplication. For a route with a Jev-ID, call jev_router_models "
+                    "action=task_verify with attempt_id and passed (boolean) after your review, even on success. "
+                    "Retry failures via jev_retry_of with the previous ID, same card and failure evidence. Preserve "
+                    "user edits and remove only rejected changes when needed. If the result has no route label "
+                    "(e.g. timeout or background launch), use jev_router_models action=task_attempts with the exact "
+                    "goal to recover the ID. Record disposition=needs_input after the child asks, then resume "
+                    "with the user's answer in context. If Hermes refused before spawning, record "
+                    "disposition=not_started and resume after fixing the refusal. Neither counts as failure.")
 
         def route_task(self, task, config):
             default = {k: v for k, v in dict(config).items() if k != "service_tier"}
             rule = _project_route()
+            retry_of = task.get("jev_retry_of")
+            if rule and retry_of:
+                raise DelegationRouteError("프로젝트 고정 또는 제외 상태에서는 Jev 재시도를 사용할 수 없습니다")
             if rule == EXCLUDED:
                 return default
             if rule and rule.startswith("local:"):  # same guards as '#sub:<local>': lease + budget, refuse if busy
@@ -648,17 +661,20 @@ def _make_backend():
             local = _local_route()
             if local:
                 cands.pop(router.key(local), None)  # the local route must pass its guards, not enter as a cloud pick
+            if retry_of:
+                return _retry_task(task, cands, default, local)
             if task.get("jev_model"):
                 pick = cands.get(task["jev_model"])
                 if not pick:  # trust boundary: only models the user allowed
                     raise DelegationRouteError(f"jev_model '{task['jev_model']}' is not an allowed model. "
                                                f"Allowed: {', '.join(sorted(cands))}")
-                result = {"provider": pick["provider"], "model": pick["model"], "label": "jev: 사용자 지정"}
+                result = _record_task({"provider": pick["provider"], "model": pick["model"], "label": "jev: 사용자 지정"},
+                                      {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "manual": True})
             else:
                 result = _route_manual(task, cands, local) or _route_task(task, cands, default, local)
             if local:
                 # An inherited fallback must not send a task to the local model without checking its budget and lease.
-                fallbacks = config.get("fallback_providers")
+                fallbacks = result.get("fallback_providers", config.get("fallback_providers"))
                 root, names = _llama_root(local["base_url"]), (local["model"], _local_alias())
                 result["fallback_providers"] = [
                     b for b in (fallbacks if isinstance(fallbacks, list) else [])
@@ -784,8 +800,12 @@ def _go_local(task: Mapping, local: dict, row: dict, why: str) -> tuple[dict | N
         if reason := _local_lock_reason():
             return None, reason
         _write_json(_lease_path(), {"goal": (task.get("goal") or "")[:300], "ts": time.time(), "child": None})
-    _log({**row, "model": router.key(local), "local": why})
-    return {**local, "label": f"{LOCAL_LABEL}({why})"}, ""
+        try:
+            result = _record_task({**local, "label": f"{LOCAL_LABEL}({why})"}, {**row, "local": why})
+        except Exception:
+            _lease_path().unlink(missing_ok=True)
+            raise
+    return result, ""
 
 
 def on_subagent_start(child_goal=None, child_session_id=None, **_):
@@ -837,43 +857,144 @@ def _route_manual(task: Mapping, cands: dict, local: dict | None) -> dict | None
     return None
 
 
-def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None) -> dict:
-    providers = {c["provider"] for c in cands.values()}
-    usage = _usage(providers, block=False) if providers else {}
-    row = {"ts": round(time.time()), "kind": "task", "task": task.get("index")}
-    tier, offer, note = str(task.get("jev_tier") or "").upper(), "", ""
-    if local:
-        if tier == "F":
-            note = f" · F 등급({LOCAL_LABEL} 제외)"
-        else:
+LOCAL_MAX_FAILURES = 3
+
+
+@contextmanager
+def _attempt_lock():
+    # Serialize verdict and retry reservations across Desktop and Gateway processes.
+    home = _home()
+    home.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(home / "attempt-lock.sqlite3", timeout=12)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        yield
+
+
+def _parent_session_id() -> str:
+    try:
+        from gateway.session_context import bound_session_env
+        return bound_session_env("HERMES_SESSION_ID")
+    except ImportError:
+        return ""
+
+
+def _attempt_rows(session: str, attempt_id: str) -> list:
+    return [r for r in rep.load(_home() / "usage.jsonl", None) if r.get("session") == session
+            and attempt_id in (r.get("attempt_id"), r.get("retry_of"))]
+
+
+def _task_goal_key(goal: str) -> str:
+    return sha256(goal.encode()).hexdigest()
+
+
+def _task_attempts(session: str, goal) -> str:
+    if not session or not isinstance(goal, str) or not goal.strip():
+        return _ok(error="현재 세션과 위임에 사용한 원래 goal이 필요합니다")
+    rows = [r for r in rep.load(_home() / "usage.jsonl", None) if r.get("session") == session]
+    verdicts = {r["attempt_id"]: r.get("disposition", r.get("passed")) for r in rows
+                if r.get("kind") == "task_verdict"}
+    key = _task_goal_key(goal)
+    attempts = [{k: r.get(k) for k in ("attempt_id", "retry_of", "ts", "task", "model", "local_failures")}
+                for r in reversed(rows) if r.get("kind") == "task" and r.get("goal_key") == key][:20]
+    for attempt in attempts:
+        attempt["verdict"] = verdicts.get(attempt["attempt_id"])
+    return _ok(attempts=attempts)
+
+
+def _verify_task(session: str, attempt_id, passed, disposition=None) -> str:
+    if (not session or not isinstance(attempt_id, str) or not attempt_id or
+            not (type(passed) is bool and disposition is None or
+                 passed is None and disposition in ("needs_input", "not_started"))):
+        return _ok(error="현재 세션의 Jev-ID와 passed 또는 disposition 중 하나가 필요합니다")
+    result = {"disposition": disposition} if disposition else {"passed": passed}
+    with _attempt_lock():
+        rows = _attempt_rows(session, attempt_id)
+        if not any(r.get("kind") == "task" and r.get("attempt_id") == attempt_id for r in rows):
+            return _ok(error="현재 세션의 위임 기록에 없는 Jev-ID입니다")
+        verdict = next((r for r in rows if r.get("kind") == "task_verdict"), None)
+        if verdict and any(verdict.get(k) != v for k, v in result.items()):
+            return _ok(error="이 시도의 검증 결과는 이미 기록되어 있습니다")
+        if not verdict and not _log({"ts": round(time.time()), "kind": "task_verdict", "session": session,
+                                     "attempt_id": attempt_id, **result}):
+            return _ok(error="검증 결과를 저장하지 못했습니다")
+    return _ok(attempt_id=attempt_id, **result)
+
+
+def _retry_task(task: Mapping, cands: dict, default: dict, local: dict | None) -> dict:
+    from agent.delegation_provider import DelegationRouteError
+    session, retry_of = _parent_session_id(), task.get("jev_retry_of")
+    text = f"{task.get('goal') or ''}\n{task.get('context') or ''}"
+    if (not session or not isinstance(retry_of, str) or task.get("jev_model")
+            or any(scope == "sub" for scope, _ in router.find_tags(text))):
+        raise DelegationRouteError("재시도에는 현재 세션의 Jev-ID만 사용하세요. jev_model과 #sub: 태그는 함께 쓸 수 없습니다")
+    with _attempt_lock():
+        rows = _attempt_rows(session, retry_of)
+        previous = next((r for r in rows if r.get("kind") == "task" and r.get("attempt_id") == retry_of), None)
+        verdict = next((r for r in rows if r.get("kind") == "task_verdict"), {})
+        failed = verdict.get("passed") is False
+        if not previous or not (failed or verdict.get("disposition") in ("needs_input", "not_started")):
+            raise DelegationRouteError("현재 세션의 실패 검증 또는 재개 사유를 먼저 기록하세요 (task_verify)")
+        if previous.get("goal_key") and previous["goal_key"] != _task_goal_key(task.get("goal") or ""):
+            raise DelegationRouteError("같은 작업을 재시도하려면 goal을 유지하고 context에 추가 정보를 적으세요")
+        if any(r.get("retry_of") == retry_of for r in rows):
+            raise DelegationRouteError("이미 재시도한 Jev-ID입니다. task_attempts에서 가장 최근 시도를 찾으세요")
+        failures = previous["local_failures"] + bool(failed and previous.get("local"))
+        retry_local = bool(previous.get("local")) and failures < LOCAL_MAX_FAILURES
+        excluded = set(previous["excluded_models"])
+        if failed:
+            excluded.add(previous["model"])
+        return _route_task({**task, "jev_tier": "L" if retry_local else "A"},
+                           {k: c for k, c in cands.items() if k not in excluded}, default, local,
+                           {"session": session, "retry_of": retry_of, "local_failures": failures,
+                            "excluded_models": sorted(excluded)})
+
+
+def _record_task(route: dict, row: dict) -> dict:
+    model = router.key(route) if route.get("provider") and route.get("model") else route.get("model")
+    saved = _log({**row, "model": model})
+    attempt_id = row.get("attempt_id")
+    if not attempt_id:
+        return route
+    if not saved:
+        from agent.delegation_provider import DelegationRouteError
+        raise DelegationRouteError("Jev 시도를 저장하지 못했습니다. 기록 없이 위임하지 않습니다")
+    return {**route, "label": f"{route['label']} · Jev-ID {attempt_id}", "fallback_providers": []}
+
+
+def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None, retry: dict | None = None) -> dict:
+    from agent.delegation_provider import DelegationRouteError
+    tier = "L" if task.get("jev_tier") == "L" else "A"
+    row = {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "tier": tier}
+    session = retry["session"] if retry else _parent_session_id() if tier == "L" else ""
+    if session:
+        row.update(retry or {"session": session, "local_failures": 0, "excluded_models": []},
+                   attempt_id=uuid4().hex, goal_key=_task_goal_key(task.get("goal") or ""))
+
+    note = ""
+    if tier == "L":
+        reason = "로컬 모델 미설정" if session else "부모 세션 식별 불가"
+        if local and session:
             reason = _local_unavailable(local, task)
             if not reason and not router.has_test_command(f"{task.get('goal') or ''}\n{task.get('context') or ''}"):
-                reason = "테스트 명령 없음"  # unverifiable work stays on frontier models
+                reason = "테스트 명령 없음"
             if not reason:
-                why = router.local_first(tier, router.all_low(usage, providers))
-                if why:
-                    result, reason = _go_local(task, local, row, why)
-                    if result:
-                        return result
-                else:
-                    offer = router.key(local)
-            if reason:
-                note = f" · {LOCAL_LABEL} 불가({reason})"
-    if not cands:
-        if note:
-            from agent.delegation_provider import DelegationRouteError
-            raise DelegationRouteError(f"허용 목록에 다른 모델이 없습니다{note}")
-        return {**default, "label": "jev: 허용 목록 없음 → 기본 경로"}
+                result, reason = _go_local(task, local, row, "L 등급")
+                if result:
+                    return result
+        note = f" · {LOCAL_LABEL} 불가({reason})"
+    elif retry and retry["local_failures"] >= LOCAL_MAX_FAILURES:
+        note = f" · 로컬 {retry['local_failures']}회 실패 → A"
 
+    if not cands:
+        if retry or local or note:
+            raise DelegationRouteError(f"사용할 수 있는 클라우드 후보가 없습니다{note}")
+        return _record_task({**default, "label": "jev: 허용 목록 없음 → 기본 경로"}, row)
+
+    providers = {c["provider"] for c in cands.values()}
+    usage = _usage(providers, block=False)
     kept = router.drop_low_quota(cands, usage)
     skipped = providers - {c["provider"] for c in kept.values()}
-    effort_cfg, aa, extra = _effort(), _aa(block=False), _extra()
-    options = router.options(list(kept.values()), aa, usage, effort_cfg, extra)
-    if local and offer:
-        slug = router.aa_slug(local["model"], "max")
-        note_cfg = str(_cfg("local_note", "") or "")
-        options[offer] = f"{router.bench_text(aa.get(slug), extra.get(slug))} | {router.LOCAL_NOTE}" + (
-            f" | {note_cfg}" if note_cfg else "")
+    options = router.options(list(kept.values()), _aa(block=False), usage, _effort(), _extra())
     route, key = _jev_key()
     try:
         state = pol.task_state(task.get("goal") or "", task.get("context") or "", bool(_cfg("send_context", True)))
@@ -881,25 +1002,20 @@ def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None) -
                        timeout=float(_cfg("task_timeout_s", TASK_TIMEOUT)))
         p = pol.pick_task(r.answers, list(options))
     except jevmod.JevError as exc:
-        _log({**row, "error": exc.reason()})
-        if note and (default.get("provider") not in providers or default.get("base_url")):
-            # An inherited/default route can be the excluded local model.
-            return {**next(iter(kept.values())), "label": f"jev 실패({exc.reason()}) → 허용 목록 첫 후보{note}"}
-        return {**default, "label": f"jev 실패({exc.reason()}) → 기본 경로{note}"}
-    if local and p["choice"] == offer:
-        result, reason = _go_local(task, local, row, f"jev {round(p['confidence'] * 100)}%")
-        if result:
-            return result
-        note = f" · {LOCAL_LABEL} 불가({reason})"
-        p = pol.pick_task(r.answers, list(kept))
-    c = cands[p["choice"]]
+        error = exc.reason()
+        # For tracked work the fallback must be a known, still-eligible model (never an inherited route).
+        if session or (local and (default.get("base_url") or
+                                  f"{default.get('provider')}/{default.get('model')}" not in kept)):
+            return _record_task({**next(iter(kept.values())), "label": f"jev 실패({error}) → 허용 목록 첫 후보{note}"},
+                                {**row, "error": error})
+        return _record_task({**default, "label": f"jev 실패({error}) → 기본 경로{note}"}, {**row, "error": error})
+    c = kept[p["choice"]]
     runner = f" · 차순위 {p['runner_up'].split('/', 1)[-1]}" if p["runner_up"] else ""
-    _log({**row, "model": p["choice"], "effort": p["effort"], "confidence": round(p["confidence"], 3),
-          "runner_up": p["runner_up"], "jev_ms": r.ms, "jev_tokens": r.usage.get("input_tokens")})
-    return {"provider": c["provider"], "model": c["model"], "reasoning_effort": p["effort"],
-            "label": f"jev {round(p['confidence'] * 100)}%{runner}"
-                     + (f" · 잔량 {router.LOW_QUOTA}% 미만 제외: {', '.join(sorted(skipped))}" if skipped else "")
-                     + note}
+    quota_note = f" · 잔량 {router.LOW_QUOTA}% 미만 제외: {', '.join(sorted(skipped))}" if skipped else ""
+    return _record_task({"provider": c["provider"], "model": c["model"], "reasoning_effort": p["effort"],
+                         "label": f"jev {round(p['confidence'] * 100)}%{runner}{quota_note}{note}"},
+                        {**row, "effort": p["effort"], "confidence": round(p["confidence"], 3),
+                         "runner_up": p["runner_up"], "jev_ms": r.ms, "jev_tokens": r.usage.get("input_tokens")})
 
 
 # ── tool: allowed-model list (first-setup picker, status) ─────────────────────
@@ -960,6 +1076,11 @@ def _pin_options() -> dict:
 
 def _models(args: dict, session_id: str = "", **_) -> str:
     action = args.get("action")
+    if action == "task_attempts":
+        return _task_attempts(session_id or _parent_session_id(), args.get("goal"))
+    if action == "task_verify":
+        return _verify_task(session_id or _parent_session_id(), args.get("attempt_id"), args.get("passed"),
+                            args.get("disposition"))
     if action in ("projects_show", "projects_widget", "projects_save", "pins_widget", "pins_save"):
         projects = _projects()
         path, pin_path = _home() / "excluded-projects.json", _home() / "pinned-projects.json"
@@ -1011,7 +1132,7 @@ def _models(args: dict, session_id: str = "", **_) -> str:
         effort = _effort()
         aa, usage = _aa(), _usage(c["provider"] for c in cands)
         return _ok(options=router.options(cands, aa, usage, effort, _extra()), effort=effort,
-                   notes=[] if aa else [_aa_status(aa)["help"]])
+                   local_note=str(_cfg("local_note", "") or ""), notes=[] if aa else [_aa_status(aa)["help"]])
     if action == "widget":
         avail, saved, effort = _available(), router.load(_config_path()), _effort()  # saved = preselected checkboxes
         aa, usage, extra = _aa(), _usage(avail), _extra()
@@ -1043,9 +1164,15 @@ MODELS_SCHEMA = {
                     "job's recommendations. action=projects_widget opens the excluded projects picker; "
                     "projects_show lists projects, exclusions and pins; projects_save saves the projects array. "
                     "action=pins_widget opens the per-project model pin picker; pins_save saves the pins object. "
-                    "A project is either excluded or pinned: the later save wins."),
+                    "A project is either excluded or pinned: the later save wins. action=task_verify records the "
+                    "parent's independent check of a Jev-ID using attempt_id and passed (boolean)."),
     "parameters": {"type": "object", "properties": {
-        "action": {"type": "string", "enum": ["status", "options", "widget", "available", "show", "save", "projects_widget", "projects_show", "projects_save", "pins_widget", "pins_save"]},
+        "action": {"type": "string", "enum": ["status", "options", "widget", "available", "show", "save", "projects_widget", "projects_show", "projects_save", "pins_widget", "pins_save", "task_verify", "task_attempts"]},
+        "attempt_id": {"type": "string", "description": "task_verify: Jev-ID from the result's route label or task_attempts."},
+        "passed": {"type": "boolean", "description": "task_verify: did independent checks pass? Use passed or disposition, not both."},
+        "disposition": {"type": "string", "enum": ["needs_input", "not_started"], "description": (
+            "task_verify: needs_input only after the child asked a question; not_started only when Hermes refused before spawning. Neither counts as failure.")},
+        "goal": {"type": "string", "description": "task_attempts: exact goal sent to delegate_task, for finding recent Jev-IDs in this session."},
         "projects": {"type": "array", "items": {"type": "string"}, "description": "projects_save: excluded project IDs (empty removes all exclusions)."},
         "pins": {"type": "object", "additionalProperties": {"type": "string"},
                  "description": "pins_save: {project_id: 'provider/model'} for every pinned project (omitted = unpinned)."},
@@ -1206,8 +1333,10 @@ def jev_command(raw_args: str = "", session_id: str = "", session_key: str = "",
         d = t["decision"]
         last = (f"\n이 세션 최근 결정: {d.line(t.get('applied_effort'))} · Jev 1순위 {d.ladder[d.asked]} · "
                 f"이어감 {d.cont:.2f} · 위험 {d.stakes:.2f}")
+    rows = rep.load(_home() / "usage.jsonl", time.time() - rep.WINDOWS["7d"])
+    weekly = rep.delegation_summary(rep.summarize(rows))
     return (f"jev-router 메인 대화 {'켜짐' if _cfg('enabled', False) else '꺼짐'} · 하위 에이전트 backend "
-            f"{_delegation_backend()}{last}\n\n{rep.report(_home().parent, '24h')}")
+            f"{_delegation_backend()}{last}\n\n{weekly}\n\n{rep.report(_home().parent, '24h')}")
 
 
 # ── registration ──────────────────────────────────────────────────────────────
@@ -1238,6 +1367,20 @@ def _rebind_image_cost_after_hooks() -> None:
     tc._collect_pre_llm_call_context = wrapped
 
 
+def _parent_guidance(info: Mapping) -> str:
+    if (info.get("platform") == "subagent" or _delegation_backend() != "jev" or not _local_alias()
+            or _project_route(info.get("session_id") or "")):
+        return ""
+    return ("# Jev 로컬 구현 위임\n"
+            "- 코드를 수정하기 전에, 설계·허용 파일·합격 기준·테스트가 확정된 구현은 직접 하지 말고 `jev_tier: L`로 위임하세요. "
+            "여러 파일도 검수할 수 있으면 L입니다. 한두 줄·설정값 수정은 직접, 미정 설계·원인 분석·고위험 작업은 A를 사용하세요.\n"
+            "- 카드에 목표·허용 파일·인터페이스·합격 기준·`Test command:`를 적고, 부모가 테스트·변경 범위를 직접 검증하세요.\n"
+            "- 이 위임은 Ponytail과 충돌하지 않습니다. 변경 범위는 늘리지 않고 부모의 설계·검증은 유지하며, "
+            "구현에 드는 구독 토큰을 줄입니다.\n"
+            "- Jev-ID가 있으면 부모 검증 결과를 `jev_router_models`의 `task_verify`로 기록하세요. "
+            "실패 재시도는 같은 카드에서 `jev_retry_of`로 연결하세요.")
+
+
 def register(ctx):
     global _ctx
     _ctx = ctx
@@ -1251,6 +1394,8 @@ def register(ctx):
     ctx.register_hook("subagent_start", on_subagent_start)
     ctx.register_hook("subagent_stop", on_subagent_stop)
     ctx.register_delegation_provider(_make_backend())
+    if register_section := getattr(ctx, "register_system_prompt_section", None):
+        register_section("jev-parent-delegation", _parent_guidance, position="after_memory", max_chars=1200)
     ctx.register_command("jev", jev_command, description="Jev 모델 라우터 (메인 대화 + 하위 에이전트)",
                          args_hint="[status|setup|model|doctor|on|off|quiet|context|report]")
     ctx.register_skill("jev-model-router", root / "skills" / "jev-model-router" / "SKILL.md",
