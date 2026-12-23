@@ -1152,7 +1152,8 @@ def _models(args: dict, session_id: str = "", **_) -> str:
 
 MODELS_SCHEMA = {
     "name": "jev_router_models",
-    "description": ("jev-router allowed models. action=status reports whether AA_API_KEY is set and AA data loads "
+    # First sentence = the deferred catalog line (80-char cap): it must tell any routed model to open the picker.
+    "description": ("jev-router models: user (re)picks models -> action=widget, show the picker. action=status reports whether AA_API_KEY is set and AA data loads "
                     "(never the key) with a Korean help text. action=options shows the facts Jev sees per allowed "
                     "model (AA scores, price, quota). action=widget writes a checkbox picker (desktop; the saved "
                     "list is preselected, so the user can reopen it any time to edit) and returns a ::preview line "
