@@ -87,7 +87,7 @@ def quota_text(usage) -> str:
     return "잔량 " + ", ".join(wins) if wins else "잔량 정보 없음"
 
 
-LOW_QUOTA = 20  # % remaining; a provider below this is skipped while another provider is not low
+LOW_QUOTA = 10  # % remaining; a provider below this is skipped while another provider is not low
 
 
 def remaining(usage):

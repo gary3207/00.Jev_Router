@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.20.0
+version: 0.20.1
 author: gary3207
 license: MIT
 ---
@@ -97,7 +97,7 @@ user asks, for example because models changed or new scores are needed:
 
 The local model (a `model_aliases` entry on a llama-server or Splash server; currently `local-glimmer`, Muse Glimmer 1.5 on
 muse-inference port 8081) saves subscription tokens and takes one task at a time. Jev never picks it for main
-turns; a main turn runs locally only with a project pin (`local:<alias>`) or when every subscription is below 20%. It needs `delegation.backend: jev`: with
+turns; a main turn runs locally only with a project pin (`local:<alias>`) or when every subscription is below 10%. It needs `delegation.backend: jev`: with
 `default` Hermes never calls Jev, so `local_alias` has no effect. Older records mention GLM-5.3-Flash
 (`local-flash`, `#sub:flash`, 65,536-token slot); that setup is retired.
 
@@ -118,9 +118,9 @@ Test command: <cmd>                      (tests you wrote first, or existing tes
    for open design, root-cause analysis or risky work. In `A`, Jev picks among the allowed cloud models and the idle
    local model, judging difficulty first: easy work goes to the cheapest model accurate enough, hard work to the most
    accurate, by the user's A/B results (AA for untested models). When every subscription
-   is below 20%, both tiers go local without asking Jev.
+   is below 10%, both tiers go local without asking Jev.
 2. **An `L` task without `Test command:` goes to cloud**. Explicit `#sub:<local>` tags, project pins and the case where
-   every subscription is below 20% are exempt. Jev may still pick local for an `A` task without one.
+   every subscription is below 10% are exempt. Jev may still pick local for an `A` task without one.
 3. The local model is skipped (label `로컬 불가(<reason>)`) while a media job holds `local_media_lock`, another
    delegated task holds the local lease, or the server is down/busy. There is no queue: an auto-routed task goes to a
    cloud model, while `#sub:<local>` and a local pin are refused. Send at most one `L` task per batch; the rest fall back
