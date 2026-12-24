@@ -96,7 +96,7 @@ user asks, for example because models changed or new scores are needed:
 ## Local model (subagents only, when `local_alias` is set)
 
 The local model (a `model_aliases` entry on a llama-server or Splash server; currently `local-glimmer`, Muse Glimmer 1.5 on
-llama.cpp port 8081) saves subscription tokens and takes one task at a time. Jev never picks it for main
+muse-inference port 8081) saves subscription tokens and takes one task at a time. Jev never picks it for main
 turns; only a project pin (`local:<alias>`) runs a main turn locally. It needs `delegation.backend: jev`: with
 `default` Hermes never calls Jev, so `local_alias` has no effect. Older records mention GLM-5.3-Flash
 (`local-flash`, `#sub:flash`, 65,536-token slot); that setup is retired.
@@ -124,7 +124,7 @@ Test command: <cmd>                      (tests you wrote first, or existing tes
    server, or two processes (Desktop and gateway) claiming at the same instant; those cases queue inside the server.
    Jev Router uses one `local_alias` and never switches or starts the server. It tokenizes the full task goal and
    context at the configured local server and reserves 8,192 tokens from the slot's context (992,000 task tokens with
-   the current 1,000,192-token Glimmer slot). A Splash server (no `/slots`) is read from `/status` as one slot. An oversized or unmeasurable task is excluded even with `L`. Files
+   the current 1,000,192-token Glimmer slot). A Splash server (no `/slots`) is read from `/status` as one slot; muse-inference (neither) is busy while a client connection is open, and its input is counted in UTF-8 bytes. An oversized or unmeasurable task is excluded even with `L`. Files
    read later, tool results and accumulated history are not part of this check.
 4. **Verify and escalate**: run the test command yourself, check the allowed-file scope with `git status` and
    `git diff` (and successful tool writes when available), and review the diff for scope, errors and duplication.

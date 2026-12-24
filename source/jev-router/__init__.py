@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import jev as jevmod
@@ -736,14 +737,32 @@ def _slots(base_url: str) -> list:
         if exc.code != 404:
             raise
     # Splash has one local worker from Jev's perspective, backed by /status instead of /slots.
-    with urllib.request.urlopen(root + "/status", timeout=3) as r:
-        status = json.load(r)
+    try:
+        with urllib.request.urlopen(root + "/status", timeout=3) as r:
+            status = json.load(r)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code != 404:
+            raise
+        return _muse_slots(root)
     active = status["active_requests"]
     prep = [status["frontend"][k] for k in ("active", "waiting")]
     if (status["ready"] is not True or status["transport"]["status_stale"] is not False
             or not isinstance(active, list) or any(type(n) is not int or n < 0 for n in prep)):
         raise ValueError("Splash status unavailable")
     return [{"n_ctx": status["maximum_context_tokens"], "is_processing": bool(active or any(prep))}]
+
+
+def _muse_slots(root: str) -> list:
+    """muse-inference has no status API: an open client connection is a request (or one that ended under 5 s ago)."""
+    with urllib.request.urlopen(root + "/v1/models", timeout=3) as r:
+        limit = json.load(r)["data"][0]["context_length"]
+    # shortcut: sees connections on this machine only, use a status API when the local model runs on another host.
+    r = subprocess.run(["/usr/sbin/lsof", "-nP", "-t", f"-iTCP:{urlsplit(root).port}", "-sTCP:ESTABLISHED"],
+                       capture_output=True, text=True, timeout=5)
+    if r.stderr:
+        raise ValueError("lsof failed")
+    return [{"n_ctx": limit, "is_processing": bool(r.stdout)}]
 
 
 def _lease_path() -> Path:
@@ -789,9 +808,15 @@ def _local_unavailable(route: dict, task: Mapping) -> str:
             tokens = json.load(r)["tokens"]
         if not isinstance(tokens, list):
             return "토큰 수 확인 실패"
+        count = len(tokens)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code != 404:
+            return "토큰 수 확인 실패"
+        count = len(text.encode())  # muse-inference has no tokenizer API; a text never has more tokens than bytes
     except Exception:
         return "토큰 수 확인 실패"
-    return f"문맥 한도 초과: {len(tokens)} > {budget} 토큰" if len(tokens) > budget else ""
+    return f"문맥 한도 초과: {count} > {budget} 토큰" if count > budget else ""
 
 
 def _go_local(task: Mapping, local: dict, row: dict, why: str) -> tuple[dict | None, str]:

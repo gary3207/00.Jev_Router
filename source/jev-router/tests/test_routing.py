@@ -618,6 +618,25 @@ class LocalTest(Base):
         self.assertEqual(r["provider"], "openai-codex")
         self.assertIn("토큰 수 확인 실패", r["label"])
 
+    def test_muse_inference_uses_connections_and_byte_count(self):
+        def muse(req, *, timeout):
+            url = req if isinstance(req, str) else req.full_url
+            if url == "http://127.0.0.1:8080/v1/models":
+                return io.BytesIO(json.dumps({"data": [{"id": "m", "context_length": 8196}]}).encode())
+            raise plugin.urllib.error.HTTPError(url, 404, "", None, io.BytesIO())
+
+        self.open_url.side_effect = muse
+        route = {"base_url": "http://127.0.0.1:8080/v1"}
+        done = plugin.subprocess.CompletedProcess
+        with patch.object(plugin.subprocess, "run", return_value=done([], 1, "", "")) as lsof:
+            self.assertEqual(plugin._local_unavailable(route, {"goal": "abc"}), "")  # 3 bytes + newline = 4
+            self.assertIn("-iTCP:8080", lsof.call_args.args[0])
+            self.assertIn("문맥 한도 초과", plugin._local_unavailable(route, {"goal": "abcd"}))
+            lsof.return_value = done([], 0, "123\n", "")
+            self.assertEqual(plugin._local_unavailable(route, {}), "다른 요청 처리 중")
+            lsof.return_value = done([], 1, "", "lsof: error")
+            self.assertEqual(plugin._local_unavailable(route, {}), "서버 응답 없음")
+
     def test_retired_local_tag_is_unknown(self):
         with self.assertRaisesRegex(RouteError, "허용 목록"):
             self.route(goal="write tests #sub:glm53")
