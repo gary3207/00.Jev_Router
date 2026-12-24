@@ -36,6 +36,7 @@ from . import router
 
 logger = logging.getLogger("jev-router")
 AA_URL = "https://artificialanalysis.ai/api/v2/language/models/free?page={}"
+AB_URL = "https://raw.githubusercontent.com/gary3207/00.Model_AB_Test/main/README.md"
 AA_TTL, USAGE_TTL = 24 * 3600, 300  # AA free tier: 1000 req/day, asks callers to cache
 TURN_TIMEOUT, TASK_TIMEOUT = 1.5, 3.0
 _ctx = None
@@ -230,6 +231,15 @@ def _fetch_aa() -> list:
 
 def _aa(block: bool = True) -> dict:
     return {r["slug"]: r for r in _cached("aa-cache.json", AA_TTL, _fetch_aa, block) or []}
+
+
+def _fetch_ab() -> list:
+    with urllib.request.urlopen(AB_URL, timeout=10) as r:
+        return router.parse_ab(r.read().decode("utf-8"))
+
+
+def _ab(block: bool = True) -> list:
+    return _cached("ab-cache.json", AA_TTL, _fetch_ab, block) or []
 
 
 def _extra() -> dict:
@@ -428,8 +438,19 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
                          asked=0, probs=[1.0], cont=0.0, stakes=0.0, tags=["프로젝트 고정"])
         _commit_turn(data, s, agent, provider, live, d, None, aa, effort_cfg)
         return
+    local = _local_route()
+    if local and not data.get("manual") and agent is not None and _switch_to_local_on_low_quota(data, agent, local):
+        provider = data["provider"] = str(agent.provider or "")
+        d = pol.Decision(ladder=[f"{provider}/{agent.model}"], tier=0,
+                         effort=effort_cfg if effort_cfg in pol.EFFORTS else "medium",
+                         asked=0, probs=[1.0], cont=0.0, stakes=0.0, tags=["잔량 부족 → 로컬"])
+        _commit_turn(data, s, agent, provider, live, d, None, aa, effort_cfg)
+        s["quota_local"] = f"{agent.provider}/{agent.model}"
+        return
     cands = {router.key(c): c for c in router.load(_config_path())}
     for k in (live, s["base"]):  # the live and the session's own model are always allowed
+        if k == s.get("quota_local") and k != s["base"]:
+            continue  # quota recovered: the local model must not keep the turn
         cands.setdefault(k, dict(zip(("provider", "model"), k.split("/", 1))))
     if agent is None:  # no agent to move: only the request's model can change
         cands = {k: c for k, c in cands.items() if c["provider"] == provider}
@@ -444,7 +465,7 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     kept = router.drop_low_quota({router.key(c): c for c in ladder}, usage)
     ladder = [c for c in ladder if router.key(c) in kept]
     keys = [router.key(c) for c in ladder]  # weakest -> strongest
-    options = router.options(ladder, aa, usage, effort_cfg, _extra())
+    options = router.options(ladder, aa, usage, effort_cfg, _extra(), _ab(block=False))
     cur = s.get("current")
     current = keys.index(cur) if cur in keys else keys.index(live) if live in keys else None
     manual = data.get("manual")
@@ -471,6 +492,24 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
         prices = {k: router.price(k.split("/", 1)[1], aa, effort_cfg) for k in keys}
         d = pol.decide(r.answers, keys, current, ms=r.ms, prices=prices, prefix=s.get("prefix", 0))
     _commit_turn(data, s, agent, provider, live, d, r, aa, effort_cfg)
+
+
+def _switch_to_local_on_low_quota(data: dict, agent, local: dict) -> bool:
+    """True when every subscription is low and the agent now runs on the local model. False = route as usual."""
+    providers = {c["provider"] for c in router.load(_config_path()) if router.key(c) != router.key(local)}
+    if not router.all_low(providers, _usage(providers, block=False)):
+        return False
+    on_local = (agent.model, (agent.base_url or "").rstrip("/")) == (local["model"], local["base_url"].rstrip("/"))
+    reason = _local_unavailable(local, {"goal": data["state"]["prompt"]})
+    if reason and not (on_local and reason == "다른 요청 처리 중"):  # already on local: that connection is ours
+        return False
+    try:
+        if not on_local:
+            _switch_provider(agent, "", _local_alias())
+    except Exception as exc:  # rolled back by Hermes
+        logger.warning("jev-router: low-quota switch to local failed: %s", exc)
+        return False
+    return True
 
 
 def _commit_turn(data: dict, s: dict, agent, provider: str, live: str, d, r, aa: dict, effort_cfg: str) -> None:
@@ -603,7 +642,7 @@ def _make_backend():
 
         @property
         def summary(self) -> str:
-            return "Jev picks each subagent's model and effort from your allowed models (AA benchmarks + quota)."
+            return "Jev picks each subagent's model and effort from your allowed cloud models and the local model (A/B test results, AA benchmarks, quota)."
 
         def task_parameters(self, config):
             return {"jev_model": {"type": "string", "description": (
@@ -612,7 +651,8 @@ def _make_backend():
                 "jev_tier": {"type": "string", "enum": ["L", "A"], "description": (
                     "L (local first): use for low- to medium-complexity implementation, including multi-file work, "
                     "when YOU fixed the design and will verify it. Give exact editable files, interfaces, acceptance "
-                    "criteria and a 'Test command: <cmd>' line in context. A (default): Jev chooses a cloud model; "
+                    "criteria and a 'Test command: <cmd>' line in context. A (default): Jev chooses among the allowed "
+                    "cloud models and the local model; "
                     "use for open design, root-cause analysis or risky work.")},
                 "jev_retry_of": {"type": "string", "description": (
                     "Retry or resume the same goal using the latest Jev-ID from its route label or task_attempts "
@@ -1010,6 +1050,25 @@ def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None, r
     elif retry and retry["local_failures"] >= LOCAL_MAX_FAILURES:
         note = f" · 로컬 {retry['local_failures']}회 실패 → A"
 
+    def _tracked_row():
+        if "attempt_id" in row or not (sid := _parent_session_id()):
+            return row
+        return {**row, "session": sid, "local_failures": 0, "excluded_models": [],
+                "attempt_id": uuid4().hex, "goal_key": _task_goal_key(task.get("goal") or "")}
+
+    local_key = router.key(local) if local else None
+    blocked = bool(retry and local_key and (local_key in (retry.get("excluded_models") or [])
+                                            or (retry.get("local_failures") or 0) >= LOCAL_MAX_FAILURES))
+    configured = {c["provider"] for c in router.load(_config_path()) if router.key(c) != local_key}
+    exhausted = bool(local and not blocked and router.all_low(configured, _usage(configured, block=False)))
+    # L already had its rule-based chance above; only A (Jev's choice) or exhausted subscriptions consider local here.
+    ready = bool(local and not blocked and (exhausted or tier == "A")) and not _local_unavailable(local, task)
+    if ready and exhausted:
+        result, _reason = _go_local(task, local, _tracked_row() if tier == "A" else row, "잔량 부족")
+        if result:
+            return result
+        ready = False  # slot taken meanwhile: do not offer local to Jev
+
     if not cands:
         if retry or local or note:
             raise DelegationRouteError(f"사용할 수 있는 클라우드 후보가 없습니다{note}")
@@ -1019,7 +1078,10 @@ def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None, r
     usage = _usage(providers, block=False)
     kept = router.drop_low_quota(cands, usage)
     skipped = providers - {c["provider"] for c in kept.values()}
-    options = router.options(list(kept.values()), _aa(block=False), usage, _effort(), _extra())
+    options = router.options(list(kept.values()), _aa(block=False), usage, _effort(), _extra(), _ab(block=False))
+    if tier == "A" and ready and local_key:
+        options[local_key] = router.local_option(local["model"], _aa(block=False), _extra(), _ab(block=False),
+                                                 _cfg("local_ab_name", ""))
     route, key = _jev_key()
     try:
         state = pol.task_state(task.get("goal") or "", task.get("context") or "", bool(_cfg("send_context", True)))
@@ -1034,6 +1096,11 @@ def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None, r
             return _record_task({**next(iter(kept.values())), "label": f"jev 실패({error}) → 허용 목록 첫 후보{note}"},
                                 {**row, "error": error})
         return _record_task({**default, "label": f"jev 실패({error}) → 기본 경로{note}"}, {**row, "error": error})
+    if local_key and p["choice"] == local_key:
+        result, _reason = _go_local(task, local, _tracked_row(), f"Jev 선택 {round(p['confidence'] * 100)}%")
+        if result:
+            return result
+        p = pol.pick_task(r.answers, [k for k in options if k != local_key])  # slot taken: best cloud from same answers
     c = kept[p["choice"]]
     runner = f" · 차순위 {p['runner_up'].split('/', 1)[-1]}" if p["runner_up"] else ""
     quota_note = f" · 잔량 {router.LOW_QUOTA}% 미만 제외: {', '.join(sorted(skipped))}" if skipped else ""

@@ -9,7 +9,7 @@ TypeSafe **Jev** selects a model and reasoning effort from the **models allowed 
 | **Each main conversation turn** | The `pre_llm_call` hook calls Jev over HTTP once per turn → if another provider is selected, moves the session agent to that provider (0.6.0, [below](#메인-턴의-provider-전환-060)) → the `llm_request` middleware applies `model`/`effort` | All allowed models (mixed providers) + session model |
 | **Subagent tasks** (`delegate_task`) | The `jev` delegation backend (`delegation.backend: jev`) calls Jev for each task and specifies provider, model, and effort | All allowed models (mixed providers) |
 
-Jev receives **Artificial Analysis (AA) benchmarks and prices** and **remaining subscription quota** for each model. Main-turn routing draws on [okjpg/jev-hermes-router](https://github.com/okjpg/jev-hermes-router) (MIT; see attribution below).
+Jev receives **the author's own A/B test results**, **Artificial Analysis (AA) benchmarks and prices** and **remaining subscription quota** for each model. Main-turn routing draws on [okjpg/jev-hermes-router](https://github.com/okjpg/jev-hermes-router) (MIT; see attribution below).
 
 - **Keep the model for continuations**: Follow-up messages such as "ok" or "진행해" keep the previous model to preserve the cache.
 - **Do not downgrade risky work**: Sending, deletion, deployment, payment, and legal/financial document tasks are not downgraded; effort is at least medium.
@@ -49,7 +49,8 @@ llm_request middleware
 
 ### Rules
 - **Candidates**: All models in the allowlist (`candidates.json`) + the currently running model + the model the session started with. If any candidate lacks an AA score, that turn is not routed and the status line gives the reason.
-- **Quota**: When a provider has less than 20% remaining and another provider has quota available, its models are removed from the candidates. If all are low or quota is unknown, all are retained. Per-model quota information is also sent to Jev.
+- **Quota**: When a provider has less than 20% remaining and another provider has quota available, its models are removed from the candidates. When all are low and a local model is configured and idle, main turns and delegations go to the local model (main-turn header: `잔량 부족 → 로컬`; they return to cloud models when quota recovers). If the local model is unavailable or quota is unknown, all cloud candidates are retained. Project pins, manual tags and `jev_model` take priority.
+- **Accuracy first**: The author's own [A/B test results](https://github.com/gary3207/00.Model_AB_Test) are read every 24 hours and shown to Jev first. Models without results are judged on AA scores. Jev is told to judge difficulty first: easy work goes to the cheapest model that is accurate enough (local first), hard or costly-mistake work to the most accurate one. Speed weighs least. Set `local_ab_name` to the local model's row name.
 - **Cost baseline**: The comparison baseline for `/jev report` is **the model the session started with**, even across provider switches. If the user changes the model manually with `/model`, that model becomes the new baseline and continuation detection starts over.
 - **Cache cost calculation**: Actual cost uses cache tokens reported by the provider. Cache reads cost 10% of the input price and writes 125% (based on Anthropic's 5-minute TTL and GPT-5.6+; AA does not provide cache prices, so these ratios are used). The first call on a turn that switches models separately reports the loss relative to retaining the cache on the same model as `모델 전환 N턴에서 잃은 cache`. This amount is already included in actual cost and is not added again. Switching models within the same provider (e.g., Opus→Haiku) also incurs a loss because the cache is not shared.
 - **Switch-cost gate (0.6.2)**: Even when Jev selects a weaker model (downgrade), the current model is retained and `전환비용 유지` is added to the status line if the cost of rewriting the cache on the new model (125% of input price) cannot be recovered in savings within `SWITCH_HORIZON` (5 turns). Savings = cached tokens × input price difference × 0.1 (cache read); output prices are excluded. This favors switching slightly less often. Upgrades (stronger models) are for quality and are not blocked by cost. Subagent tasks do not use the cache and are excluded. Switch costs are not sent to Jev; the plugin decides after receiving Jev's answer.
@@ -65,7 +66,7 @@ llm_request middleware
 
 ## Local model delegation (subagents only)
 
-Jev selects a local model only for subagent delegation. The main conversation runs on a local model only when a project model is pinned (`local:<alias>`); in that case Jev does not decide.
+Jev selects a local model only for subagent delegation. The main conversation runs on a local model only when a project model is pinned (`local:<alias>`) or when every subscription is below 20%; Jev does not decide in either case.
 
 Register a llama-server or Splash model in Hermes `model_aliases` and specify it as Jev Router's `local_alias`. Only one local model is specified; Jev Router does not start the server or switch models. The current example is Muse Glimmer 1.5 (`local-glimmer`, muse-inference on 8081). Qwen4 (Splash) and GLM-5.3-Flash in earlier records are no longer the default local route.
 
@@ -93,7 +94,7 @@ delegation:
   Rules: preserve existing behavior and error handling; no new dependencies or writes outside the allowed files
   Test command: <cmd>                      (tests written by the parent first, or existing tests)
   ```
-- **Delegation route `jev_tier`**: `L` tries local first for reviewable implementation with a fixed design, editable files, acceptance criteria and tests, including multi-file work. `A` (default) lets Jev pick an allowed cloud model and effort for open design, root-cause analysis or risky work. Low subscription quota never adds local to `A`.
+- **Delegation route `jev_tier`**: `L` tries local first for reviewable implementation with a fixed design, editable files, acceptance criteria and tests, including multi-file work. `A` (default) lets Jev pick among the allowed cloud models and the local model, for open design, root-cause analysis or risky work. A busy local model is left out. When every subscription is below 20%, both tiers go local without asking Jev, even without a test command.
 - **Parent guidance**: New sessions that use Jev delegation and have a local model configured are prompted to hand off eligible implementation before editing. Handle one- or two-line and configuration edits directly. Ponytail's minimal-change rule and the parent's verification responsibility still apply.
 - **Test command required**: `L` uses cloud if `goal` or `context` lacks a `Test command: <cmd>` (or `테스트 명령: <cmd>`) line. Explicit `#sub:<local>` tags and project pins are exempt. The existing `local_note` remains visible for reference via `jev_router_models action=options`.
 - **One task at a time (no queue)**: The local server accepts one task at a time. If `local_media_lock`, a delegation lease, or server status (llama-server `/slots`; Splash `/status` if that returns 404; if both return 404, muse-inference: open connections on its port) indicates busy or no response, local is excluded. There is no waiting: Jev automatic assignment goes to a cloud model, while `#sub:<local>` and local pins are rejected with `로컬 불가(사유)`. The lease is released at `subagent_stop`; leases that did not start expire after 120 seconds, and started leases after 2 hours 10 minutes.
@@ -181,7 +182,7 @@ Open a **new session** and ask `jev-model-router 설정해줘`.
 - In the desktop app, a checkbox selection screen appears in the chat. Check only the models to allow and press **Save**. The button changes to "저장 요청 전송됨 ✓" once the request is delivered.
 - The picker file is written to `.jev-router/` (git-ignored) in the conversation's working folder. Hermes desktop does not render HTML from outside the working folder inside the chat (only a file card), and saving does not work from the side preview pane.
 - In a messenger or CLI, use clarify multi-select.
-- Choose one local model not from the allowlist but from Hermes `model_aliases` entries with `model` and `base_url` (custom endpoint). Changing it via the selection screen's "local model" item or `/jev model` saves it in `local_alias`; it is used only for subagent delegation.
+- Choose one local model not from the allowlist but from Hermes `model_aliases` entries with `model` and `base_url` (custom endpoint). Changing it via the selection screen's "local model" item or `/jev model` saves it in `local_alias`; it is used for subagent delegation and for main turns when every subscription is below 20%.
 - On saving, the selection is validated against the models authenticated in this environment. It is stored in `$HERMES_HOME/jev-router/candidates.json` separately for each profile.
 - The selection screen can be reopened after saving. Ask `Jev 허용 모델 다시 고르기` in chat or use `/jev model`.
 - To exclude specific projects, ask `Jev 라우팅 제외 프로젝트 선택해줘` in chat, check the projects, and save. Registered projects are selected per profile; excluded projects retain the existing model for main conversations and use the default delegation path for subagents. If project identification fails, Jev routing is skipped for that call for safety.
@@ -262,6 +263,7 @@ If `provider`, `model`, and `api_mode` in the output differ from their initial v
 ## Changelog
 | Version | Changes |
 |---|---|
+| 0.20.0 | Judge by the author's own A/B test results first (AA for untested models). Tell Jev to assess difficulty first, then pick the cheapest model that is accurate enough, with speed weighted least. Add the local model to the `A` delegation options. When every subscription is below 20%, send delegations and main turns to the local model and return when quota recovers. Add the `local_ab_name` setting. Includes muse-inference local server support. |
 | 0.19.0 | Consolidate delegation into L (local first) and A (cloud automatic). Add parent delegation and Ponytail guidance, escalation after three local failures with failed-model exclusion, parent verification records and seven-day metrics. |
 | 0.18.0 | Rebind image token estimates after main-turn model switches. Compare task-relevant benchmark scores across effort levels and add an AA leaderboard refresh tool. Include Glimmer pilot reports and the stage-two reproduction code. |
 | 0.17.0 | Recommend `L` (local first) through medium-complexity implementation with a fixed design, edit scope, acceptance criteria, and tests. `A` is automatic selection; the tier values and local guards are unchanged. Update Korean and English operational examples to Glimmer. |

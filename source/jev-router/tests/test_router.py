@@ -110,5 +110,58 @@ class RouterTest(unittest.TestCase):
         self.assertIsNone(router.price("gpt-6.1-sol", AA, "medium"))
 
 
+    def test_parse_ab_only_uses_yeongeok_table(self):
+        text = ("# README\n| 순위 | 구성 |\n| --- | --- |\n| 1 | Other | high | 1/1 | 1/1 | 1/1 | 1/1 | **4/4** | 1분 | 1 |\n\n"
+                "### 영역별 점수\n\n"
+                "| 순위 | 구성 | 추론 강도 | 코딩 | 추론 | 요약 | 분류 | 전체 | 총 소요시간 | tok/s |\n"
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+                "| 🥇 | Claude Opus 5.6 (high) | high | 53/53 | 40/40 | 15/15 | 15/15 | **123/123** | 15분 | 67.7 ‡ |\n"
+                "| 4 | Muse Glimmer 1.5 | xhigh | 53/53 | 39/40 | 15/15 | 14/15 | **121/123** | 5시간 29분 | 46.1 |\n"
+                "| 5 | Bad | high | 1/1 | 1/1 | 1/1 | 1/1 | N/A | 1분 | 1 |\n\n"
+                "### 다음\n| 1 | Later | high | 1/1 | 1/1 | 1/1 | 1/1 | **4/4** | 1분 | 1 |\n")
+        self.assertEqual(router.parse_ab(text), [
+            {"name": "Claude Opus 5.6 (high)", "effort": "high", "coding": "53/53", "reasoning": "40/40", "total": "123/123"},
+            {"name": "Muse Glimmer 1.5", "effort": "xhigh", "coding": "53/53", "reasoning": "39/40", "total": "121/123"}])
+        with self.assertRaises(ValueError):
+            router.parse_ab("# no table\n")
+
+    def test_ab_text_orders_efforts_and_matches_by_slug(self):
+        rows = [
+            {"name": "Claude Opus 5.6 (high)", "effort": "high", "coding": "53/53", "reasoning": "40/40", "total": "123/123"},
+            {"name": "Claude Opus 5.6 (medium)", "effort": "medium", "coding": "53/53", "reasoning": "39/40", "total": "122/123"},
+            {"name": "Muse Glimmer 1.5", "effort": "xhigh", "coding": "53/53", "reasoning": "39/40", "total": "121/123"},
+            {"name": "Muse Glimmer 1.5 + DFlash", "effort": "high", "coding": "53/53", "reasoning": "40/40", "total": "123/123"},
+        ]
+        self.assertEqual(router.ab_text("claude-opus-5-6", rows),
+                         "실측 정답률(우선) medium 122/123(코딩 53/53, 추론 39/40); high 123/123(코딩 53/53, 추론 40/40)")
+        self.assertEqual(router.ab_text("Muse-Glimmer-1.5", rows),
+                         "실측 정답률(우선) xhigh 121/123(코딩 53/53, 추론 39/40)")
+        self.assertEqual(router.ab_text("unknown", rows), "")
+        self.assertEqual(router.ab_text("anything", rows, name="Muse Glimmer 1.5 + DFlash"),
+                         "실측 정답률(우선) high 123/123(코딩 53/53, 추론 40/40)")
+
+    def test_options_with_ab_and_local_option(self):
+        ab = [{"name": "Claude Opus 5.6 (high)", "effort": "high", "coding": "53/53", "reasoning": "40/40", "total": "123/123"}]
+        aa = {"claude-opus-5-6-medium": {"name": "Claude Opus 5.6 (Medium)", "evaluations": {
+            "artificial_analysis_intelligence_index": 55}, "pricing": {"price_1m_input_tokens": 5, "price_1m_output_tokens": 25}}}
+        o = router.options([{"provider": "anthropic", "model": "claude-opus-5.6"},
+                            {"provider": "x", "model": "unknown-x"}], aa, USAGE, "medium", ab=ab)
+        self.assertTrue(o["anthropic/claude-opus-5.6"].startswith(
+            "실측 정답률(우선) high 123/123(코딩 53/53, 추론 40/40) | 보조 AA[Claude Opus 5.6]"), o["anthropic/claude-opus-5.6"])
+        self.assertTrue(o["x/unknown-x"].startswith("실측 없음 | 벤치마크 없음 | 잔량 정보 없음"), o["x/unknown-x"])
+        local = router.local_option("claude-opus-5.6", {"claude-opus-5-6": aa["claude-opus-5-6-medium"]}, {}, ab)
+        self.assertIn("실측 정답률(우선) high 123/123", local)
+        self.assertNotIn("$5/$25", local)  # pricing removed
+        self.assertTrue(local.endswith("로컬: 비용 없음, 구독 소모 없음"), local)
+
+    def test_all_low(self):
+        def u(*used):
+            return {"windows": [{"label": "w", "used_percent": x} for x in used]}
+        self.assertTrue(router.all_low(["a", "b"], {"a": u(90), "b": u(95)}))
+        self.assertFalse(router.all_low(["a", "b"], {"a": u(90), "b": u(50)}))
+        self.assertFalse(router.all_low(["a", "b"], {"a": u(90), "b": None}))
+        self.assertFalse(router.all_low([], {"a": u(90)}))
+
+
 if __name__ == "__main__":
     unittest.main()

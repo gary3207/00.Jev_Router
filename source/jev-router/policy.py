@@ -35,15 +35,17 @@ CATEGORY_GUIDE = (
     "work, not only 종합: code changes, debugging and tests -> FrontierCode(코딩), TB4.1(에이전트코딩) and 엔지니어링; "
     "multi-step tool use or automation -> 자동화(에이전트) and TB4.1; planning and operations -> 전략; finance -> 금융; "
     "legal -> 법률; anything else -> 종합. Compare models at the effort the work needs.")
+ACCURACY_FIRST = (" First judge how hard the task is, then choose the cheapest model whose accuracy is enough for it "
+                  "(로컬 is free, then lower $/Mtok). Easy work (typo, lookup, small routine function or edit) does not "
+                  "need the top scorer: a few test items of difference do not matter there. Hard, ambiguous or "
+                  "costly-mistake work: choose the most accurate. '실측 정답률' is the user's own test and outweighs "
+                  "other benchmarks. Speed matters least.")
 TURN_MODEL_INSTR = (
     "Which model should answer `prompt`, given `recent_turns` as context for what the user is doing? Options are "
-    "listed weakest to strongest with benchmark scores, price and remaining quota. Choose the cheapest model whose "
-    "scores are enough for the nature of the work (not its length): trivial lookups and yes/no need the weakest; "
-    "planning, architecture, puzzling debugging or costly-mistake review need the strongest." + CATEGORY_GUIDE)
+    "listed weakest to strongest with test results, benchmark scores, price and remaining quota." + ACCURACY_FIRST + CATEGORY_GUIDE)
 TASK_MODEL_INSTR = (
-    "Which model should run `task` as an autonomous subagent? Options carry benchmark scores, price and remaining "
-    "quota. Choose the cheapest model whose scores are enough for the task's difficulty and stakes; prefer stronger "
-    "models for hard or high-stakes work; avoid models whose remaining quota is low." + CATEGORY_GUIDE)
+    "Which model should run `task` as an autonomous subagent? Options carry test results, benchmark scores, price "
+    "and remaining quota. A 로컬 option costs nothing and uses no subscription." + ACCURACY_FIRST + CATEGORY_GUIDE)
 CONTINUATION_Q = {"type": "noul", "instructions": (
     "`prompt` is a follow-up that depends on the previous turn rather than a new task: an approval (\"yes\", "
     "\"go ahead\"), \"continue\", a small tweak to what was just produced, or a reaction to it.")}

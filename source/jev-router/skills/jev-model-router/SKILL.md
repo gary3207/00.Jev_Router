@@ -1,7 +1,7 @@
 ---
 name: jev-model-router
 description: "Use when setting up Jev routing or delegating subagents. Jev routes."
-version: 0.19.0
+version: 0.20.0
 author: gary3207
 license: MIT
 ---
@@ -97,7 +97,7 @@ user asks, for example because models changed or new scores are needed:
 
 The local model (a `model_aliases` entry on a llama-server or Splash server; currently `local-glimmer`, Muse Glimmer 1.5 on
 muse-inference port 8081) saves subscription tokens and takes one task at a time. Jev never picks it for main
-turns; only a project pin (`local:<alias>`) runs a main turn locally. It needs `delegation.backend: jev`: with
+turns; a main turn runs locally only with a project pin (`local:<alias>`) or when every subscription is below 20%. It needs `delegation.backend: jev`: with
 `default` Hermes never calls Jev, so `local_alias` has no effect. Older records mention GLM-5.3-Flash
 (`local-flash`, `#sub:flash`, 65,536-token slot); that setup is retired.
 
@@ -115,7 +115,9 @@ Test command: <cmd>                      (tests you wrote first, or existing tes
 
 1. **Route**: use `L` for reviewable implementation, including multi-file work, when you fixed the design and will
    verify it. Delegate such implementation before editing it yourself, except for trivial edits. Use `A` (default)
-   for open design, root-cause analysis or risky work. `A` picks from allowed cloud models only, regardless of quota.
+   for open design, root-cause analysis or risky work. In `A`, Jev picks among the allowed cloud models and the idle
+   local model, judging accuracy first from the user's A/B results (AA for untested models). When every subscription
+   is below 20%, both tiers go local without asking Jev.
 2. **No `Test command:` = no automatic local assignment**. Explicit `#sub:<local>` tags and project pins are exempt.
 3. The local model is skipped (label `로컬 불가(<reason>)`) while a media job holds `local_media_lock`, another
    delegated task holds the local lease, or the server is down/busy. There is no queue: an auto-routed task goes to a

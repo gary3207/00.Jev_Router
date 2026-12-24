@@ -70,6 +70,7 @@ class Base(unittest.TestCase):
             f.unlink()
         (HOME / "jev-router").mkdir(exist_ok=True)
         (HOME / "jev-router" / "aa-cache.json").write_text(json.dumps(AA))
+        (HOME / "jev-router" / "ab-cache.json").write_text("[]")
         plugin._ctx = Ctx()
         # module-level stubs can be replaced by other test files at discover time; pin what routing reads
         plugin._home, plugin._env, plugin._effort = (lambda: HOME / "jev-router"), ENV.get, (lambda: "medium")
@@ -668,7 +669,6 @@ class LocalTest(Base):
         self.assertFalse(plugin._lease_active())
 
     def test_auto_local_needs_a_test_command(self):
-        self.quota(anthropic=90, openai_codex=95)
         self.reply = answers({self.LOCAL: 0.9, "openai-codex/gpt-6-sol": 0.1})
         r = self.route("L", context="no verification given")
         self.assertEqual(r["provider"], "openai-codex")
@@ -695,13 +695,78 @@ class LocalTest(Base):
         self.assertEqual(options["local_note"], "own test 27/27")
         self.assertNotIn(self.LOCAL, options["options"])
 
-    def test_a_and_omitted_tier_never_offer_local_even_when_quota_low(self):
-        self.quota(anthropic=90, openai_codex=95)
+    def test_tier_a_offers_local_to_jev_and_jev_pick_is_tracked(self):
+        self.reply = answers({self.LOCAL: 0.9, "anthropic/claude-haiku-5-5": 0.1})
+        r = self.route("A")
+        self.assertIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
+        self.assertEqual((r["provider"], r["model"]), ("custom", "glm-5.3-flash"))
+        self.assertIn("Jev 선택 90%", r["label"])
+        self.assertIn("Jev-ID ", r["label"])
+
+    def test_busy_local_is_not_offered_to_jev(self):
+        self.slots[0]["is_processing"] = True
         self.reply = answers({"anthropic/claude-haiku-5-5": 1.0})
-        for tier in ("A", None):
-            self.assertEqual(self.route(tier)["provider"], "anthropic")
-        self.assertTrue(all(self.LOCAL not in a[1]["model"]["criteria"] for a in self.asked))
-        self.open_url.assert_not_called()
+        r = self.route("A")
+        self.assertEqual(r["provider"], "anthropic")
+        self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
+
+    def test_both_providers_low_sends_task_to_local_without_jev(self):
+        self.quota(anthropic=90, openai_codex=95)
+        r = self.route("A")
+        self.assertEqual((r["provider"], r["model"]), ("custom", "glm-5.3-flash"))
+        self.assertIn("잔량 부족", r["label"])
+        self.assertEqual(self.asked, [])
+
+    def test_only_one_provider_low_still_asks_jev(self):
+        self.quota(anthropic=90, openai_codex=3)
+        self.reply = answers({"openai-codex/gpt-6-sol": 0.9, "anthropic/claude-haiku-5-5": 0.1})
+        r = self.route("A")
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
+        self.assertEqual(r["provider"], "openai-codex")
+
+    def test_retry_after_three_local_failures_does_not_offer_local_again(self):
+        backend = plugin._make_backend()
+        task = {"goal": "write tests", "context": "Test command: t", "jev_tier": "L"}
+        for i in range(3):
+            route = backend.route_task(task, {"model": ""})
+            self.assertEqual(route["provider"], "custom")
+            attempt = route["label"].split("Jev-ID ")[1]
+            task["jev_retry_of"] = attempt
+            plugin._models({"action": "task_verify", "attempt_id": attempt, "passed": False}, session_id="parent")
+            plugin.on_subagent_start(child_goal=task["goal"], child_session_id=str(i))
+            plugin.on_subagent_stop(child_session_id=str(i))
+        self.reply = answers({"anthropic/claude-haiku-5-5": 1.0, "openai-codex/gpt-6-sol": 0.1})
+        route = backend.route_task(task, {"model": ""})
+        self.assertEqual(route["provider"], "anthropic")
+        self.assertIn("로컬 3회 실패", route["label"])
+        self.assertNotIn(self.LOCAL, self.asked[-1][1]["model"]["criteria"])
+
+    def test_main_turn_quota_low_switches_to_local_and_back(self):
+        self.quota(anthropic=90, openai_codex=95)
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        calls = []
+
+        def switch(a, provider, model):
+            calls.append((provider, model))
+            if model == "local-flash":
+                a.provider, a.model, a.base_url = "custom", "glm-5.3-flash", "http://127.0.0.1:8080/v1"
+            else:
+                a.provider, a.model, a.base_url = provider, model, ""
+        with patch.object(plugin, "_switch_provider", switch):
+            data = {"state": {"prompt": "hello"}}
+            plugin._decide_turn(data, "s1", agent, "anthropic", "claude-haiku-5-5")
+            self.assertEqual(calls, [("", "local-flash")])
+            self.assertEqual((data["decision"].key, data["decision"].tags), ("custom/glm-5.3-flash", ["잔량 부족 → 로컬"]))
+            self.assertEqual(plugin._session["s1"]["quota_local"], "custom/glm-5.3-flash")
+            self.assertEqual(self.asked, [])
+            self.quota(anthropic=3, openai_codex=3)
+            self.reply = answers({"anthropic/claude-haiku-5-5": 0.9, "openai-codex/gpt-6-sol": 0.1})
+            data2 = {"state": {"prompt": "again"}}
+            plugin._decide_turn(data2, "s1", agent, agent.provider, agent.model)
+        self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
+        self.assertEqual((agent.provider, agent.model), ("anthropic", "claude-haiku-5-5"))
+        self.assertEqual(data2["decision"].key, "anthropic/claude-haiku-5-5")
 
     def test_three_reviewed_local_failures_escalate_and_failed_cloud_is_not_reused(self):
         backend = plugin._make_backend()

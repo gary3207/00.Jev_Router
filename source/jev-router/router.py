@@ -133,7 +133,45 @@ def effort_text(model: str, aa: dict, extra: dict) -> str:
     return "effort " + "/".join(TABLE_EFFORTS) + "별 " + ", ".join(parts)
 
 
-def options(candidates: list, aa: dict, usage: dict, effort: str, extra: dict = None) -> dict:
+def parse_ab(text: str) -> list:
+    """Rows of the '### 영역별 점수' table in the A/B README: {name, effort, coding, reasoning, total}."""
+    lines = (text or "").splitlines()
+    start = next((i for i, l in enumerate(lines) if l.strip() == "### 영역별 점수"), None)
+    if start is None:
+        raise ValueError("no '### 영역별 점수' table")
+    header = next((i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("| 순위 |")), None)
+    if header is None:
+        raise ValueError("no '### 영역별 점수' table")
+    rows = []
+    for line in lines[header + 1:]:
+        if not line.strip().startswith("|"):
+            break
+        cells = [c.strip().replace("*", "") for c in line.strip().strip("|").split("|")]
+        if len(cells) < 8 or not re.fullmatch(r"\d+/\d+", cells[7] or ""):
+            continue
+        rows.append({"name": cells[1], "effort": cells[2], "coding": cells[3], "reasoning": cells[4], "total": cells[7]})
+    if not rows:
+        raise ValueError("no '### 영역별 점수' rows")
+    return rows
+
+
+def ab_text(model: str, rows, name: str = "") -> str:
+    """'실측 정답률(우선) ...' from A/B rows for model (or exact row name), efforts low/medium/high/xhigh first."""
+    if name:
+        matched = [r for r in rows or [] if r.get("name") == name]
+    else:
+        target = aa_slug(model, "max")
+        matched = [r for r in rows or []
+                   if aa_slug(re.sub(r" \([^)]*\)$", "", r.get("name") or "").lower().replace(" ", "-"), "max") == target]
+    if not matched:
+        return ""
+    order = {e: i for i, e in enumerate(TABLE_EFFORTS)}
+    matched = sorted(matched, key=lambda r: order.get(r.get("effort"), len(order)))
+    return "실측 정답률(우선) " + "; ".join(
+        f"{r['effort']} {r['total']}(코딩 {r['coding']}, 추론 {r['reasoning']})" for r in matched)
+
+
+def options(candidates: list, aa: dict, usage: dict, effort: str, extra: dict = None, ab=()) -> dict:
     """Jev choice options {provider/model: one-line facts}; aa/extra keyed by AA slug, usage by provider."""
     extra = extra or {}
     out = {}
@@ -147,8 +185,28 @@ def options(candidates: list, aa: dict, usage: dict, effort: str, extra: dict = 
             bench = f"AA[{name}] {table}" + (f" | ${p[0]:g}/${p[1]:g}/Mtok" if p else "")
         else:
             bench = bench_text(aa.get(slug), extra.get(slug))
-        out[key(c)] = f"{bench} | {quota_text(usage.get(c['provider']))}"
+        quota = quota_text(usage.get(c["provider"]))
+        measured = ab_text(c["model"], ab) if ab else ""
+        if measured:
+            out[key(c)] = f"{measured} | 보조 {bench} | {quota}"
+        elif ab:
+            out[key(c)] = f"실측 없음 | {bench} | {quota}"
+        else:
+            out[key(c)] = f"{bench} | {quota}"
     return out
+
+
+def local_option(model: str, aa: dict, extra, ab, ab_name: str = "") -> str:
+    slug = aa_slug(model, "max")
+    row = {k: v for k, v in (aa.get(slug) or {}).items() if k != "pricing"}
+    bench = bench_text(row, (extra or {}).get(slug))
+    return f"{ab_text(model, ab, ab_name) or '실측 없음'} | 보조 {bench} | 로컬: 비용 없음, 구독 소모 없음"
+
+
+def all_low(providers, usage: dict) -> bool:
+    """True only when every (non-empty) provider's lowest remaining quota is known and below LOW_QUOTA."""
+    providers = list(providers or [])
+    return bool(providers) and all((r := remaining((usage or {}).get(p))) is not None and r < LOW_QUOTA for p in providers)
 
 
 def strength(c: dict, aa: dict, effort: str):
