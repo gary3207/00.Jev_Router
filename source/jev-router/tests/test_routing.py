@@ -742,6 +742,25 @@ class LocalTest(Base):
         self.assertIn("로컬 3회 실패", route["label"])
         self.assertNotIn(self.LOCAL, self.asked[-1][1]["model"]["criteria"])
 
+    def test_local_picked_in_a_escalates_after_three_failures_or_one_without_test_command(self):
+        backend = plugin._make_backend()
+        for context, attempts, low in (("Test command: t", 3, False), ("no command", 1, False),
+                                       ("Test command: t", 3, True)):
+            with self.subTest(context=context, low=low):
+                task = {"goal": f"goal {attempts} {low}", "context": context}
+                self.reply = answers({self.LOCAL: 0.9, "anthropic/claude-haiku-5-5": 0.1})
+                for i in range(attempts):
+                    route = backend.route_task(task, {"model": ""})
+                    self.assertEqual(route["provider"], "custom")
+                    task["jev_retry_of"] = attempt = route["label"].split("Jev-ID ")[1]
+                    plugin._models({"action": "task_verify", "attempt_id": attempt, "passed": False}, session_id="parent")
+                    plugin.on_subagent_start(child_goal=task["goal"], child_session_id=str(i))
+                    plugin.on_subagent_stop(child_session_id=str(i))
+                if low:
+                    self.quota(anthropic=90, openai_codex=95)
+                self.assertEqual(backend.route_task(task, {"model": ""})["provider"], "anthropic")
+                self.assertNotIn(self.LOCAL, self.asked[-1][1]["model"]["criteria"])
+
     def test_main_turn_quota_low_switches_to_local_and_back(self):
         self.quota(anthropic=90, openai_codex=95)
         agent = FakeAgent("anthropic", "claude-haiku-5-5")

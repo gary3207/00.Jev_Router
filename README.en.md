@@ -85,6 +85,30 @@ delegation:
   backend: jev          # Required for all Jev subagent routing, including local delegation
 ```
 
+### At a glance
+
+The first matching row decides where work goes.
+
+| Situation | Subagent delegation | Main conversation |
+|---|---|---|
+| Project pin, manual tag or `jev_model` | The named model | The named model (local only through a project pin) |
+| `L` task with a test command | Local | Not applicable |
+| Every subscription below 20% | Local | Local (returns to cloud when quota recovers) |
+| Anything else | Jev picks among cloud models and local (`L`: cloud only) | Jev picks among cloud models |
+
+If the local model is busy or not responding, work goes to a cloud model, except that a delegation that names the local model is refused. Jev's selection criteria are under "Accuracy first" in [Rules](#rules).
+
+Escalation after local failures:
+
+| Task run locally (`L` or `A`) | Moves to cloud after |
+|---|---|
+| With a test command | 3 local failures |
+| Without a test command | 1 local failure |
+
+Once escalated, a task does not return to local even when quota is low. Failures are not detected automatically: the parent must review the result, record the failure and retry with `jev_retry_of` for it to count.
+
+### Detailed rules
+
 - **Prerequisite**: Local delegation works only with `delegation.backend: jev`. With `default`, Hermes does not call Jev, so saving `local_alias` will not route locally. Check: `hermes config get delegation.backend`.
 - **Division of roles**: The main conversation (parent model) designs and reviews; the local model handles only implementation whose design is complete. Put a task card in the `context` of an `L` task.
   ```text
@@ -96,10 +120,10 @@ delegation:
   ```
 - **Delegation route `jev_tier`**: `L` tries local first for reviewable implementation with a fixed design, editable files, acceptance criteria and tests, including multi-file work. `A` (default) lets Jev pick among the allowed cloud models and the local model, for open design, root-cause analysis or risky work. A busy local model is left out. When every subscription is below 20%, both tiers go local without asking Jev, even without a test command.
 - **Parent guidance**: New sessions that use Jev delegation and have a local model configured are prompted to hand off eligible implementation before editing. Handle one- or two-line and configuration edits directly. Ponytail's minimal-change rule and the parent's verification responsibility still apply.
-- **Test command required**: `L` uses cloud if `goal` or `context` lacks a `Test command: <cmd>` (or `테스트 명령: <cmd>`) line. Explicit `#sub:<local>` tags and project pins are exempt. The existing `local_note` remains visible for reference via `jev_router_models action=options`.
+- **Test command required**: `L` uses cloud if `goal` or `context` lacks a `Test command: <cmd>` (or `테스트 명령: <cmd>`) line. Explicit `#sub:<local>` tags, project pins and the case where every subscription is below 20% are exempt. Jev can also pick local for an `A` task without this line. The existing `local_note` remains visible for reference via `jev_router_models action=options`.
 - **One task at a time (no queue)**: The local server accepts one task at a time. If `local_media_lock`, a delegation lease, or server status (llama-server `/slots`; Splash `/status` if that returns 404; if both return 404, muse-inference: open connections on its port) indicates busy or no response, local is excluded. There is no waiting: Jev automatic assignment goes to a cloud model, while `#sub:<local>` and local pins are rejected with `로컬 불가(사유)`. The lease is released at `subagent_stop`; leases that did not start expire after 120 seconds, and started leases after 2 hours 10 minutes.
 - **Long input**: The delegation `goal` and `context` are counted using the configured local server's `/tokenize`. The input budget is the context size of a free slot reported by `/slots` (Splash uses `maximum_context_tokens` from `/status`; muse-inference uses `context_length` from `/v1/models` and, having no `/tokenize`, counts UTF-8 bytes as an upper bound on tokens) minus 8,192 tokens. A Glimmer slot with a 1,000,192-token context leaves **992,000 tokens** for input. If exceeded or unverifiable, local is excluded even for `L`; an explicit `#sub:glimmer` is rejected with a reason. The reserve is for system prompt, tools, and output, not an output limit. Files read after delegation, tool results, and accumulated history cannot be measured in advance.
-- **Verification and escalation**: The parent independently checks tests and edit scope, then records the route label's `Jev-ID` with `jev_router_models action=task_verify`, `attempt_id` and `passed`. On failure, resubmit the same card with evidence and the previous ID in `jev_retry_of`. Three failed local attempts (one initial attempt and up to two retries) move the task to `A`. From then on, previously failed models are excluded for that task; the router stops when no candidate remains. A cloud assignment due to local unavailability is not a local failure. `NEEDS_INPUT` is not failure either. The parent still determines acceptance and scope.
+- **Verification and escalation**: The parent independently checks tests and edit scope, then records the route label's `Jev-ID` with `jev_router_models action=task_verify`, `attempt_id` and `passed`. On failure, resubmit the same card with evidence and the previous ID in `jev_retry_of`. Three failed local attempts (one initial attempt and up to two retries) move the task to `A`. A task without a test command moves after one failure. From then on, previously failed models are excluded for that task; the router stops when no candidate remains. A cloud assignment due to local unavailability is not a local failure. `NEEDS_INPUT` is not failure either. The parent still determines acceptance and scope.
 - **Resuming and upgrading**: Replace old `jev_tier: F` calls with `A`, reload the plugin, and use a new session. Untrackable L requests are not assigned locally. If a timeout or background result omits the `Jev-ID`, use `jev_router_models action=task_attempts` with the original `goal` to find it in the current session. For a child question or a refusal before spawning, record `disposition: needs_input` or `not_started` with `task_verify`, respectively. Keep `goal` unchanged and resume with the latest ID, adding the answer or fix in `context`. Neither disposition increments the failure count or adds an excluded model. A retry cannot be combined with a `#sub:` tag or `jev_model`.
 - **7-day metrics**: `/jev` and `/jev report 7d` show logged delegation attempts (including retries), the `L` share, and the pass rate among reviewed first local attempts. Unreviewed attempts, resumed attempts without a verdict, and legacy L records whose attempt order is unknown are shown separately. `local_done` child status is not used as a pass verdict.
 - **Pilot results (December 16 and 19, 2026)**: On the same 12 tasks with fixed designs and 1–3 files, [Qwen4](Jev_Local_Pilot_20261216.en.md) and Glimmer both passed 11/12 on the first attempt and 12/12 after one local retry. In a separate set of three harder Glimmer tasks, 3/3 passed functional tests and 2/3 passed when edit scope was included. The specified five-file task passed, but the root-cause task wrote a temporary script outside scope and was escalated. This does not establish the production auto-routing rate or reliability on five-or-more-file work in general.

@@ -116,9 +116,11 @@ Test command: <cmd>                      (tests you wrote first, or existing tes
 1. **Route**: use `L` for reviewable implementation, including multi-file work, when you fixed the design and will
    verify it. Delegate such implementation before editing it yourself, except for trivial edits. Use `A` (default)
    for open design, root-cause analysis or risky work. In `A`, Jev picks among the allowed cloud models and the idle
-   local model, judging accuracy first from the user's A/B results (AA for untested models). When every subscription
+   local model, judging difficulty first: easy work goes to the cheapest model accurate enough, hard work to the most
+   accurate, by the user's A/B results (AA for untested models). When every subscription
    is below 20%, both tiers go local without asking Jev.
-2. **No `Test command:` = no automatic local assignment**. Explicit `#sub:<local>` tags and project pins are exempt.
+2. **An `L` task without `Test command:` goes to cloud**. Explicit `#sub:<local>` tags, project pins and the case where
+   every subscription is below 20% are exempt. Jev may still pick local for an `A` task without one.
 3. The local model is skipped (label `로컬 불가(<reason>)`) while a media job holds `local_media_lock`, another
    delegated task holds the local lease, or the server is down/busy. There is no queue: an auto-routed task goes to a
    cloud model, while `#sub:<local>` and a local pin are refused. Send at most one `L` task per batch; the rest fall back
@@ -133,7 +135,8 @@ Test command: <cmd>                      (tests you wrote first, or existing tes
    If the route label includes `Jev-ID`, record your verdict with `jev_router_models` (`action: task_verify`,
    `attempt_id`, `passed: true|false`), even on success. On failure, keep user edits intact and retry the same card
    with the failure evidence and `jev_retry_of` set to the most recent failed ID. Three local failures move the
-   task to `A`, excluding models that failed on that task from then on. No candidates left means stop. An unavailable
+   task to `A` (one failure if the task has no test command), excluding models that failed on that task from then on.
+   No candidates left means stop. An unavailable
    local slot is not a local failure. If the label has no ID, use `jev_router_models action=task_attempts` with the
    exact `goal`. Record `disposition: needs_input` on a child question or `not_started` on a refusal before spawning.
    Resume with the same goal and latest ID, adding the answer or fix to context. Neither disposition counts as a
