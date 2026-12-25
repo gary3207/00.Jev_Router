@@ -14,9 +14,9 @@ sys.modules.setdefault("hermes_cli", types.ModuleType("hermes_cli"))
 sys.modules["hermes_cli.config"] = types.SimpleNamespace(
     get_env_value_prefer_dotenv=lambda k: KEY["value"] if k == "AA_API_KEY" else None)
 
-_spec = importlib.util.spec_from_file_location("jevr_pkg", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
+_spec = importlib.util.spec_from_file_location("router_pkg", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
 plugin = importlib.util.module_from_spec(_spec)
-sys.modules["jevr_pkg"] = plugin
+sys.modules["router_pkg"] = plugin
 _spec.loader.exec_module(plugin)
 
 
@@ -75,8 +75,8 @@ class StatusTest(unittest.TestCase):
         plugin._home = lambda: home
         try:
             plugin._session_record = lambda _sid="": types.SimpleNamespace(cwd=str(cwd))
-            self.assertEqual(plugin._widget_path("setup.html", "s1"), cwd / ".jev-router" / "setup.html")
-            self.assertEqual((cwd / ".jev-router" / ".gitignore").read_text(), "*\n")
+            self.assertEqual(plugin._widget_path("setup.html", "s1"), cwd / ".decision-router" / "setup.html")
+            self.assertEqual((cwd / ".decision-router" / ".gitignore").read_text(), "*\n")
             plugin._session_record = lambda _sid="": None
             self.assertEqual(plugin._widget_path("setup.html"), home / "setup.html")
             plugin._session_record = lambda _sid="": types.SimpleNamespace(cwd=str(cwd / "gone"))

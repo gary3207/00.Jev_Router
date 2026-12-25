@@ -2,7 +2,7 @@
 
 The free AA API has no coding/agentic index (null for every model); the leaderboard page embeds every model x effort
 row with per-evaluation scores, so no browser is needed.
-Usage: fetch_leaderboard.py [aa-extra.json]   (default: jev-router/aa-extra.json under $HERMES_HOME or ~/.hermes)
+Usage: fetch_leaderboard.py [aa-extra.json]   (default: decision-router/aa-extra.json under $HERMES_HOME or ~/.hermes)
 """
 import datetime
 import json
@@ -50,7 +50,7 @@ def scores(rows: list) -> dict:
 def main(path: Optional[Path] = None) -> None:
     if path is None:
         home = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
-        path = home / "jev-router" / "aa-extra.json"
+        path = home / "decision-router" / "aa-extra.json"
     req = urllib.request.Request(URL, headers={"User-Agent": "Mozilla/5.0"})
     new = scores(models(urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "replace")))
     if not new:

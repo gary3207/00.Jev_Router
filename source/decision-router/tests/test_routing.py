@@ -35,11 +35,11 @@ sys.modules.setdefault("agent", types.ModuleType("agent"))
 sys.modules["agent.delegation_provider"] = types.SimpleNamespace(DelegationProvider=_Provider,
                                                                  DelegationRouteError=RouteError)
 
-_spec = importlib.util.spec_from_file_location("jevr_pkg2", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
+_spec = importlib.util.spec_from_file_location("router_pkg2", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
 plugin = importlib.util.module_from_spec(_spec)
-sys.modules["jevr_pkg2"] = plugin
+sys.modules["router_pkg2"] = plugin
 _spec.loader.exec_module(plugin)
-jev, pol, rep = plugin.jevmod, plugin.pol, plugin.rep
+api, pol, rep = plugin.api, plugin.pol, plugin.rep
 
 AA = [{"slug": s, "evaluations": {"artificial_analysis_intelligence_index": v},
        "pricing": {"price_1m_input_tokens": pin, "price_1m_output_tokens": pout}}
@@ -66,30 +66,30 @@ def answers(probs, effort=1.0, cont=0.0, stakes=0.0):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        for f in HOME.glob("jev-router/*"):
+        for f in HOME.glob("decision-router/*"):
             f.unlink()
-        (HOME / "jev-router").mkdir(exist_ok=True)
-        (HOME / "jev-router" / "aa-cache.json").write_text(json.dumps(AA))
-        (HOME / "jev-router" / "ab-cache.json").write_text("[]")
+        (HOME / "decision-router").mkdir(exist_ok=True)
+        (HOME / "decision-router" / "aa-cache.json").write_text(json.dumps(AA))
+        (HOME / "decision-router" / "ab-cache.json").write_text("[]")
         plugin._ctx = Ctx()
         # module-level stubs can be replaced by other test files at discover time; pin what routing reads
-        plugin._home, plugin._env, plugin._effort = (lambda: HOME / "jev-router"), ENV.get, (lambda: "medium")
+        plugin._home, plugin._env, plugin._effort = (lambda: HOME / "decision-router"), ENV.get, (lambda: "medium")
         plugin._usage_one = lambda provider: None  # no real `hermes usage` calls in tests
         plugin._turn.clear()
         plugin._session.clear()
         self.asked = []
         self.reply = None
-        self._ask = jev.ask
+        self._ask = api.ask
 
         def fake_ask(state, questions, **kw):
             self.asked.append((state, questions, kw))
             if isinstance(self.reply, Exception):
                 raise self.reply
-            return jev.JevResult(answers=self.reply, usage={"input_tokens": 100}, ms=300)
-        jev.ask = fake_ask
+            return api.DecisionResult(answers=self.reply, usage={"input_tokens": 100}, ms=300)
+        api.ask = fake_ask
 
     def tearDown(self):
-        jev.ask = self._ask
+        api.ask = self._ask
 
     def save(self, *keys):
         plugin.router.save(plugin._config_path(), [dict(zip(("provider", "model"), k.split("/", 1))) for k in keys])
@@ -115,27 +115,27 @@ class ProjectExclusionTest(Base):
         modules = {"persistence_assembly": types.SimpleNamespace(open_persistence_reader=lambda *a, **k: nullcontext(reader)),
                    "persistence.core.identity": types.SimpleNamespace(SessionId=lambda s: s),
                    "hermes_cli.projects_db": db}
-        plugin._write_json(HOME / "jev-router" / "excluded-projects.json", ["p1"])
+        plugin._write_json(HOME / "decision-router" / "excluded-projects.json", ["p1"])
         with patch.dict(sys.modules, modules):
             self.assertEqual(plugin._project_route("s1"), plugin.EXCLUDED)
             session.project_id = None
             self.assertIsNone(plugin._project_route("s1"))
-            plugin._write_json(HOME / "jev-router" / "excluded-projects.json", ["p2"])
+            plugin._write_json(HOME / "decision-router" / "excluded-projects.json", ["p2"])
             self.assertEqual(plugin._project_route("s1"), plugin.EXCLUDED)
-            plugin._write_json(HOME / "jev-router" / "pinned-projects.json", {"p2": "anthropic/claude-haiku-5-5"})
-            plugin._write_json(HOME / "jev-router" / "excluded-projects.json", [])
+            plugin._write_json(HOME / "decision-router" / "pinned-projects.json", {"p2": "anthropic/claude-haiku-5-5"})
+            plugin._write_json(HOME / "decision-router" / "excluded-projects.json", [])
             self.assertEqual(plugin._project_route("s1"), "anthropic/claude-haiku-5-5")
             session.project_id = ""
             self.assertIsNone(plugin._project_route("s1"))
 
     def test_missing_session_is_safely_skipped_when_exclusions_exist(self):
-        plugin._write_json(HOME / "jev-router" / "excluded-projects.json", ["p1"])
+        plugin._write_json(HOME / "decision-router" / "excluded-projects.json", ["p1"])
         with patch.dict(sys.modules, {"gateway.session_context": types.SimpleNamespace(bound_session_env=lambda _: "")}):
             self.assertEqual(plugin._project_route(), plugin.EXCLUDED)
 
     def test_widget_includes_projects_and_saved_selection(self):
         with patch.object(plugin, "_projects", return_value=[{"id": "p1", "name": "one"}]):
-            plugin._write_json(HOME / "jev-router" / "excluded-projects.json", ["p1"])
+            plugin._write_json(HOME / "decision-router" / "excluded-projects.json", ["p1"])
             result = json.loads(plugin._models({"action": "projects_widget"}))
             html = Path(result["path"]).read_text()
             self.assertIn('"name": "one"', html)
@@ -236,17 +236,17 @@ class ProjectPinTest(Base):
         self.assertNotIn("decision", data)
         self.assertIn("프로젝트 고정", data["error"])
 
-    def test_pinned_project_delegation_overrides_tags_and_jev_model(self):
+    def test_pinned_project_delegation_overrides_tags_and_decision_model(self):
         self.save("anthropic/claude-haiku-5-5")
         with patch.object(plugin, "_project_route", return_value="openai-codex/gpt-6-sol"):
             for task in ({"goal": "x"}, {"goal": "x #sub:claude-haiku-5-5"},
-                         {"goal": "x", "jev_model": "anthropic/claude-haiku-5-5"}):
+                         {"goal": "x", "decision_model": "anthropic/claude-haiku-5-5"}):
                 r = plugin._make_backend().route_task(task, {"model": "default"})
                 self.assertEqual((r["provider"], r["model"]), ("openai-codex", "gpt-6-sol"))
         self.assertEqual(self.asked, [])
 
 
-class JevTransportTest(unittest.TestCase):
+class DecisionTransportTest(unittest.TestCase):
     def test_key_sent_as_bearer_and_errors_sanitized(self):
         seen = {}
 
@@ -254,15 +254,15 @@ class JevTransportTest(unittest.TestCase):
             seen.update(url=url, headers=headers)
             return 200, json.dumps({"model": "jev-1", "answers": {"s": {"type": "noul", "noul": 0.2}}}).encode()
         q = {"s": {"type": "noul", "instructions": "x"}}
-        r = jev.ask({"prompt": "hi"}, q, key="k1", fetch=fetch)
+        r = api.ask({"prompt": "hi"}, q, key="k1", fetch=fetch)
         self.assertEqual(seen["headers"]["Authorization"], "Bearer k1")
         self.assertTrue(seen["url"].startswith("https://"))
         self.assertEqual(r.answers["s"]["noul"], 0.2)
-        with self.assertRaises(jev.JevError) as e:
-            jev.ask({}, q, key="k1", fetch=lambda *a: (401, b"secret body"))
+        with self.assertRaises(api.DecisionError) as e:
+            api.ask({}, q, key="k1", fetch=lambda *a: (401, b"secret body"))
         self.assertEqual(e.exception.reason(), "http_error 401")
-        with self.assertRaises(jev.JevError):
-            jev.ask({}, q, key="", fetch=fetch)
+        with self.assertRaises(api.DecisionError):
+            api.ask({}, q, key="", fetch=fetch)
 
 
 class PolicyTest(unittest.TestCase):
@@ -335,7 +335,7 @@ class MainTurnTest(Base):
         head = plugin.on_transform_llm_output(turn_id="t1", response_text="hello")
         self.assertTrue(head.startswith("```\n⚙️ claude-haiku-5-5") and head.endswith("```\n\nhello"))
         self.assertIsNone(plugin.on_transform_llm_output(turn_id="t1", response_text=head))  # once per turn
-        log = (HOME / "jev-router" / "usage.jsonl").read_text()
+        log = (HOME / "decision-router" / "usage.jsonl").read_text()
         row = json.loads(log.splitlines()[0])
         self.assertEqual((row["applied"], row["p_run"], row["p_base"]), ("claude-haiku-5-5", [1, 5], [5, 25]))
         self.assertNotIn("apikey_secret", log)
@@ -348,7 +348,7 @@ class MainTurnTest(Base):
 
     def test_codex_effort(self):
         self.save("openai-codex/gpt-6-sol")
-        (HOME / "jev-router" / "aa-cache.json").write_text(json.dumps(
+        (HOME / "decision-router" / "aa-cache.json").write_text(json.dumps(
             AA + [{"slug": "gpt-6-astra-medium", "evaluations": {"artificial_analysis_intelligence_index": 60}}]))
         self.reply = answers({"openai-codex/gpt-6-sol": 0.9}, effort=0)
         req = self.turn(provider="openai-codex", model="gpt-6-astra", request={"model": "gpt-6-astra"})["request"]
@@ -356,7 +356,7 @@ class MainTurnTest(Base):
 
     def test_fails_open(self):
         self.save("anthropic/claude-haiku-5-5")
-        self.reply = jev.JevError("timeout_or_transport")
+        self.reply = api.DecisionError("timeout_or_transport")
         self.assertIsNone(self.turn())
         self.assertIn("timeout_or_transport", plugin.on_transform_llm_output(turn_id="t1", response_text="x"))
 
@@ -453,7 +453,7 @@ class BackendTest(Base):
 
     def quota(self, **used):
         for p, pct in used.items():
-            (HOME / "jev-router" / f"quota-{p.replace('_', '-')}.json").write_text(
+            (HOME / "decision-router" / f"quota-{p.replace('_', '-')}.json").write_text(
                 json.dumps({"windows": [{"label": "w", "used_percent": pct}]}))
 
     def route(self):
@@ -479,10 +479,10 @@ class BackendTest(Base):
     def test_user_override_validated_and_failure_falls_back(self):
         self.save("anthropic/claude-haiku-5-5")
         b = plugin._make_backend()
-        self.assertEqual(b.route_task({"jev_model": "anthropic/claude-haiku-5-5"}, {})["model"], "claude-haiku-5-5")
+        self.assertEqual(b.route_task({"decision_model": "anthropic/claude-haiku-5-5"}, {})["model"], "claude-haiku-5-5")
         with self.assertRaises(RouteError):
-            b.route_task({"jev_model": "openai/gpt-x"}, {})
-        self.reply = jev.JevError("missing_key")
+            b.route_task({"decision_model": "openai/gpt-x"}, {})
+        self.reply = api.DecisionError("missing_key")
         route = b.route_task({"goal": "x"}, {"model": "default-model", "service_tier": "fast"})
         self.assertEqual(route["model"], "default-model")
         self.assertNotIn("service_tier", route)
@@ -522,7 +522,7 @@ class LocalTest(Base):
         CONFIG.pop("model_aliases", None)
 
     def route(self, tier=None, goal="write tests", context="Test command: t", default=None):
-        task = {"goal": goal, "context": context, **({"jev_tier": tier} if tier else {})}
+        task = {"goal": goal, "context": context, **({"decision_tier": tier} if tier else {})}
         return plugin._make_backend().route_task(task, default or {"model": ""})
 
     def test_long_goal_and_context_skip_local_even_on_tier_l(self):
@@ -572,7 +572,7 @@ class LocalTest(Base):
 
     def test_long_task_does_not_fall_back_to_local_when_jev_fails(self):
         self.slots[0]["n_ctx"] = 8196
-        self.reply = jev.JevError("missing_key")
+        self.reply = api.DecisionError("missing_key")
         r = self.route("L", context="a b c", default={"provider": "custom", "model": self.LOCAL.split("/")[1]})
         self.assertEqual(r["provider"], "anthropic")
         self.assertIn("문맥 한도 초과", r["label"])
@@ -644,7 +644,7 @@ class LocalTest(Base):
         self.assertEqual(self.asked, [])
 
     def test_tier_guidance_includes_medium_implementation_without_new_tier(self):
-        tier = plugin._make_backend().task_parameters({})["jev_tier"]
+        tier = plugin._make_backend().task_parameters({})["decision_tier"]
         self.assertEqual(tier["enum"], ["L", "A"])
         self.assertIn("low- to medium-complexity implementation", tier["description"])
         self.assertIn("Test command:", tier["description"])
@@ -684,7 +684,7 @@ class LocalTest(Base):
                 {"tool_name": "terminal", "tool_input": {"targets": {}}}]
         plugin.on_subagent_stop(child_session_id="c9", child_status="completed", duration_ms=61500,
                                 tool_call_history=hist)
-        row = [json.loads(l) for l in (HOME / "jev-router" / "usage.jsonl").read_text().splitlines()][-1]
+        row = [json.loads(l) for l in (HOME / "decision-router" / "usage.jsonl").read_text().splitlines()][-1]
         self.assertEqual((row["kind"], row["status"], row["secs"], row["files"]),
                          ("local_done", "completed", 62, ["a.py", "b.py"]))
         self.assertEqual(rep.summarize([row])["local_done"], {"completed": 1})
@@ -701,7 +701,7 @@ class LocalTest(Base):
         self.assertIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
         self.assertEqual((r["provider"], r["model"]), ("custom", "glm-5.3-flash"))
         self.assertIn("Jev 선택 90%", r["label"])
-        self.assertIn("Jev-ID ", r["label"])
+        self.assertIn("Route-ID ", r["label"])
 
     def test_busy_local_is_not_offered_to_jev(self):
         self.slots[0]["is_processing"] = True
@@ -727,12 +727,12 @@ class LocalTest(Base):
 
     def test_retry_after_three_local_failures_does_not_offer_local_again(self):
         backend = plugin._make_backend()
-        task = {"goal": "write tests", "context": "Test command: t", "jev_tier": "L"}
+        task = {"goal": "write tests", "context": "Test command: t", "decision_tier": "L"}
         for i in range(3):
             route = backend.route_task(task, {"model": ""})
             self.assertEqual(route["provider"], "custom")
-            attempt = route["label"].split("Jev-ID ")[1]
-            task["jev_retry_of"] = attempt
+            attempt = route["label"].split("Route-ID ")[1]
+            task["decision_retry_of"] = attempt
             plugin._models({"action": "task_verify", "attempt_id": attempt, "passed": False}, session_id="parent")
             plugin.on_subagent_start(child_goal=task["goal"], child_session_id=str(i))
             plugin.on_subagent_stop(child_session_id=str(i))
@@ -752,7 +752,7 @@ class LocalTest(Base):
                 for i in range(attempts):
                     route = backend.route_task(task, {"model": ""})
                     self.assertEqual(route["provider"], "custom")
-                    task["jev_retry_of"] = attempt = route["label"].split("Jev-ID ")[1]
+                    task["decision_retry_of"] = attempt = route["label"].split("Route-ID ")[1]
                     plugin._models({"action": "task_verify", "attempt_id": attempt, "passed": False}, session_id="parent")
                     plugin.on_subagent_start(child_goal=task["goal"], child_session_id=str(i))
                     plugin.on_subagent_stop(child_session_id=str(i))
@@ -789,7 +789,7 @@ class LocalTest(Base):
 
     def test_three_reviewed_local_failures_escalate_and_failed_cloud_is_not_reused(self):
         backend = plugin._make_backend()
-        task = {"goal": "write tests", "context": "Test command: t", "jev_tier": "L"}
+        task = {"goal": "write tests", "context": "Test command: t", "decision_tier": "L"}
         cloud = "anthropic/claude-haiku-5-5"
         self.reply = answers({cloud: 1.0, "openai-codex/gpt-6-sol": 0.1})
         config = {"provider": "anthropic", "model": "claude-haiku-5-5",
@@ -798,8 +798,8 @@ class LocalTest(Base):
             for i in range(3):
                 route = backend.route_task(task, config)
                 self.assertEqual(route["provider"], "custom")
-                attempt = route["label"].split("Jev-ID ")[1]
-                task["jev_retry_of"] = attempt
+                attempt = route["label"].split("Route-ID ")[1]
+                task["decision_retry_of"] = attempt
                 with self.assertRaisesRegex(RouteError, "검증"):
                     backend.route_task(task, config)
                 self.assertEqual(json.loads(plugin._models({"action": "task_verify", "attempt_id": attempt,
@@ -809,25 +809,25 @@ class LocalTest(Base):
             route = backend.route_task(task, config)
             self.assertEqual(route["provider"], "anthropic")
             self.assertIn("로컬 3회 실패", route["label"])
-            attempt = route["label"].split("Jev-ID ")[1]
+            attempt = route["label"].split("Route-ID ")[1]
             self.assertIn("error", json.loads(plugin._models({"action": "task_verify", "attempt_id": attempt,
                                                               "passed": False}, session_id="another-session")))
             plugin._models({"action": "task_verify", "attempt_id": attempt, "passed": False}, session_id="parent")
-            task["jev_retry_of"] = attempt
-            self.reply = jev.JevError("timeout")
+            task["decision_retry_of"] = attempt
+            self.reply = api.DecisionError("timeout")
             route = backend.route_task(task, config)
             self.assertEqual(route["provider"], "openai-codex")
             self.assertEqual(route["fallback_providers"], [])
             self.assertNotIn(cloud, self.asked[-1][1]["model"]["criteria"])
-            task["jev_retry_of"] = route["label"].split("Jev-ID ")[1]
-            plugin._models({"action": "task_verify", "attempt_id": task["jev_retry_of"], "passed": False},
+            task["decision_retry_of"] = route["label"].split("Route-ID ")[1]
+            plugin._models({"action": "task_verify", "attempt_id": task["decision_retry_of"], "passed": False},
                            session_id="parent")
             with self.assertRaisesRegex(RouteError, "후보"):
                 backend.route_task(task, config)
 
     def test_recovery_quietly_preserves_retry_history_without_a_label(self):
         backend = plugin._make_backend()
-        task = {"goal": "recover exact task", "context": "Test command: t", "jev_tier": "L"}
+        task = {"goal": "recover exact task", "context": "Test command: t", "decision_tier": "L"}
         cfg = {"provider": "anthropic", "model": "claude-haiku-5-5"}
         self.reply = answers({"anthropic/claude-haiku-5-5": 1.0, "openai-codex/gpt-6-sol": 0.1})
 
@@ -837,7 +837,7 @@ class LocalTest(Base):
 
         def verdict(**result):
             attempt = lookup()[0]["attempt_id"]
-            task["jev_retry_of"] = attempt
+            task["decision_retry_of"] = attempt
             self.assertEqual(json.loads(plugin._models({"action": "task_verify", "attempt_id": attempt, **result},
                                                        session_id="parent"))["attempt_id"], attempt)
 
@@ -882,7 +882,7 @@ class LocalTest(Base):
         self.open_url.assert_not_called()
 
     def test_parent_guidance_precedes_editing_and_skips_disabled_or_pinned_routes(self):
-        with (patch.object(plugin, "_delegation_backend", return_value="jev"),
+        with (patch.object(plugin, "_delegation_backend", return_value="decision"),
               patch.object(plugin, "_project_route", return_value=None) as project):
             info = {"session_id": "s1", "platform": "local"}
             text = plugin._parent_guidance(info)
@@ -909,10 +909,10 @@ class LocalTest(Base):
             {"kind": "task", "tier": "L", "model": self.LOCAL, "ts": now - 8 * 86400},
         ):
             plugin._log({"ts": now - 2 * 86400, **row})
-        output = plugin.jev_command()
+        output = plugin.router_command()
         self.assertIn("최근 7일 위임 시도 5건 · L 4/5 (80%)", output)
         self.assertIn("로컬 첫 시도 검증 합격 1/2 (50%) · 미검증 1건", output)
-        self.assertIn("로컬 첫 시도 검증 합격 1/2 (50%)", plugin.jev_command("report 7d"))
+        self.assertIn("로컬 첫 시도 검증 합격 1/2 (50%)", plugin.router_command("report 7d"))
 
     def test_busy_or_down_or_media_falls_back_to_frontier(self):
         self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
@@ -1068,7 +1068,7 @@ class SwitchCostTest(unittest.TestCase):
 
 
 class PickModelsTest(Base):
-    """`/jev model` and the save tool: cloud list plus the local (custom endpoint) model."""
+    """`/router model` and the save tool: cloud list plus the local (custom endpoint) model."""
     ALIAS = {"model": "/m/qwen4.gguf", "provider": "custom", "base_url": "http://127.0.0.1:8081/v1"}
 
     def setUp(self):
@@ -1093,7 +1093,7 @@ class PickModelsTest(Base):
             return next(script, None)
         plugin._ctx = Ctx(local_alias="")
         plugin._ctx.ask_choice = ask
-        return plugin.jev_command("model")
+        return plugin.router_command("model")
 
     def test_only_custom_endpoint_aliases_are_local_choices(self):
         self.assertEqual(list(plugin._local_aliases()), ["local-qwen4"])
@@ -1117,7 +1117,7 @@ class PickModelsTest(Base):
     def test_desktop_local_session_skips_the_picker(self):
         plugin._ctx = Ctx(local_alias="")
         plugin._ctx.ask_choice = lambda *a: self.fail("Desktop must not be asked")
-        self.assertEqual(plugin.jev_command("model", platform="local"), plugin.PICK_IN_CHAT)
+        self.assertEqual(plugin.router_command("model", platform="local"), plugin.PICK_IN_CHAT)
 
     def test_save_rejects_unknown_local_alias_and_keeps_list(self):
         before = plugin._config_path().read_text()

@@ -1,8 +1,8 @@
 """Live check of main-turn provider switching (uses your real accounts and Jev key; two short turns).
 
-Run with Hermes' own python:  <hermes python> -I source/jev-router-cross-provider-check.py [provider/model]
+Run with Hermes' own python:  <hermes python> -I source/decision-router-cross-provider-check.py [provider/model]
 It builds a standalone AIAgent on provider/model (default anthropic/claude-opus-5-5) with plugins loaded in-process
-and prints the provider/model/api_mode the agent ends up on after each turn. A change means jev-router switched it.
+and prints the provider/model/api_mode the agent ends up on after each turn. A change means decision-router switched it.
 """
 import json
 import os
@@ -21,6 +21,6 @@ agent = AIAgent(model=model, provider=rt.get("provider"), api_key=rt.get("api_ke
                 session_id=f"jevcheck-{int(time.time())}", max_iterations=2)
 for q in ["1+1은? 숫자만 답해", "분산 시스템에서 exactly-once 처리를 위한 아키텍처 트레이드오프를 3줄로 설계 비교해줘"]:
     t = time.time()
-    out = agent.chat(q) or ""  # the reply starts with jev-router's header line: ⚙️ <model> · effort ...
+    out = agent.chat(q) or ""  # the reply starts with decision-router's header line: ⚙️ <model> · effort ...
     print(json.dumps({"start": f"{provider}/{model}", "now": f"{agent.provider}/{agent.model}", "api_mode": agent.api_mode,
                       "secs": round(time.time() - t, 1), "reply": out[:120]}, ensure_ascii=False))

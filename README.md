@@ -1,4 +1,4 @@
-# 00.Jev_Router
+# 00.Decision_Router
 
 > English: [README.en.md](README.en.md)
 
@@ -7,7 +7,7 @@ TypeSafe **Jev**가 **사용자가 허용한 모델** 중에서 모델과 reason
 | 대상 | 방식 | 모델 범위 |
 |---|---|---|
 | **메인 대화의 매 턴** | `pre_llm_call` hook이 턴마다 1회 Jev를 HTTP로 호출 → 다른 provider가 뽑히면 세션 agent를 그 provider로 옮김(0.6.0, [아래](#메인-턴의-provider-전환-060)) → `llm_request` middleware가 `model`/`effort` 적용 | 모든 허용 모델(provider 혼합) + 세션 모델 |
-| **하위 에이전트 작업** (`delegate_task`) | delegation backend `jev`(`delegation.backend: jev`)가 작업마다 Jev를 호출해 provider·model·effort를 지정 | 모든 허용 모델(provider 혼합) |
+| **하위 에이전트 작업** (`delegate_task`) | delegation backend `decision`(`delegation.backend: decision`)가 작업마다 Jev를 호출해 provider·model·effort를 지정 | 모든 허용 모델(provider 혼합) |
 
 Jev에는 모델마다 **직접 시험한 A/B 결과**, **Artificial Analysis(AA) 벤치마크·가격**, **구독 잔량**을 함께 보냅니다. 메인 턴은 [okjpg/jev-hermes-router](https://github.com/okjpg/jev-hermes-router)(MIT)의 방식을 가져왔습니다(아래 출처).
 
@@ -15,21 +15,21 @@ Jev에는 모델마다 **직접 시험한 A/B 결과**, **Artificial Analysis(AA
 - **위험한 작업은 낮추지 않음**: 전송·삭제·배포·결제·법률/금융 문서 작업은 모델을 낮추지 않고 effort를 최소 medium으로 둡니다.
 - **확률 질량으로 판단**: 모델을 낮추려면 P(그 모델 이하) ≥ 0.60, 올리려면 P(그 모델 이상) ≥ 0.50이어야 합니다.
 - **fail-open**: 키가 없거나, Jev가 시간 초과(1.5초) 또는 오류를 내거나, 플러그인 오류가 나면 요청을 바꾸지 않고 응답 위에 `⚠️ 라우팅 안 됨 · <사유>` 한 줄을 붙입니다.
-- **표시줄**: 응답 위에 `⚙️ claude-haiku-5-5 · effort low · 90% · 이어감 · 210ms` 형식의 한 줄을 붙입니다. `/jev quiet`로 숨길 수 있습니다.
-- **기록·리포트**: 실제로 쓴 모델·토큰·cache를 `$HERMES_HOME/jev-router/usage.jsonl`에 기록합니다. `/jev report [24h|7d|30d|all]`로 세션 모델 대비 비용 절감을 추정합니다. 비용은 AA 정가 기준입니다.
-- **하위 에이전트**: Hermes 기본 `delegate_task`의 병렬 실행, `output_schema`, 진행 표시를 유지합니다. 사용자가 모델을 지정하면 `jev_model`(허용 목록만 가능)을 씁니다. 추적 중인 작업은 Jev 호출이 실패해도 제외 조건을 통과한 클라우드 후보 안에서만 계속합니다.
+- **표시줄**: 응답 위에 `⚙️ claude-haiku-5-5 · effort low · 90% · 이어감 · 210ms` 형식의 한 줄을 붙입니다. `/router quiet`로 숨길 수 있습니다.
+- **기록·리포트**: 실제로 쓴 모델·토큰·cache를 `$HERMES_HOME/decision-router/usage.jsonl`에 기록합니다. `/router report [24h|7d|30d|all]`로 세션 모델 대비 비용 절감을 추정합니다. 비용은 AA 정가 기준입니다.
+- **하위 에이전트**: Hermes 기본 `delegate_task`의 병렬 실행, `output_schema`, 진행 표시를 유지합니다. 사용자가 모델을 지정하면 `decision_model`(허용 목록만 가능)을 씁니다. 추적 중인 작업은 Jev 호출이 실패해도 제외 조건을 통과한 클라우드 후보 안에서만 계속합니다.
 
-### 명령 `/jev`
+### 명령 `/router`
 | 명령 | 동작 |
 |---|---|
-| `/jev` | 상태, 최근 결정, 최근 7일 위임 지표와 24시간 리포트 |
-| `/jev setup` | Jev 키 확인과 시험 호출 → 메인 턴 라우팅 켜기 → `delegation.backend: jev` 설정 |
-| `/jev model` | 허용 모델·로컬 모델을 처음 설정할 때처럼 다시 고름(프로바이더 선택 → 모델을 고르면 허용/해제 → 저장). 에이전트 턴 없이 동작하며, 선택 창을 쓸 수 없는 화면에서는 아무것도 바꾸지 않음 |
-| `/jev doctor` | 키(값은 표시하지 않음)·Jev 응답·허용 모델·AA·backend 점검 |
-| `/jev on` / `/jev off` | 메인 턴 라우팅 켜기/끄기 |
-| `/jev quiet` | 표시줄 숨기기/보이기 |
-| `/jev context on\|off` | 직전 사용자 메시지 2개를 Jev에 보낼지 여부 |
-| `/jev report [기간]` | 사용 리포트 |
+| `/router` | 상태, 최근 결정, 최근 7일 위임 지표와 24시간 리포트 |
+| `/router setup` | Jev 키 확인과 시험 호출 → 메인 턴 라우팅 켜기 → `delegation.backend: decision` 설정 |
+| `/router model` | 허용 모델·로컬 모델을 처음 설정할 때처럼 다시 고름(프로바이더 선택 → 모델을 고르면 허용/해제 → 저장). 에이전트 턴 없이 동작하며, 선택 창을 쓸 수 없는 화면에서는 아무것도 바꾸지 않음 |
+| `/router doctor` | 키(값은 표시하지 않음)·Jev 응답·허용 모델·AA·backend 점검 |
+| `/router on` / `/router off` | 메인 턴 라우팅 켜기/끄기 |
+| `/router quiet` | 표시줄 숨기기/보이기 |
+| `/router context on\|off` | 직전 사용자 메시지 2개를 Jev에 보낼지 여부 |
+| `/router report [기간]` | 사용 리포트 |
 
 ## 메인 턴의 provider 전환 (0.6.0)
 
@@ -48,9 +48,9 @@ llm_request middleware
 
 ### 규칙
 - **후보**: 허용 목록(`candidates.json`) 전체 + 지금 실행 중인 모델 + 세션이 처음 시작한 모델. 후보에 AA 점수가 없는 모델이 하나라도 있으면 그 턴은 라우팅하지 않고 표시줄에 사유를 남깁니다.
-- **잔량**: 어떤 provider의 잔량이 5% 미만이면 다른 provider에 여유가 있을 때 후보에서 뺍니다. 모두 부족하고 로컬 모델이 설정돼 있으며 비어 있으면, 메인 턴과 위임을 로컬 모델로 보냅니다(메인 턴 표시: `잔량 부족 → 로컬`, 잔량이 회복되면 클라우드로 복귀). 로컬을 쓸 수 없거나 잔량을 모르면 클라우드 후보를 전부 유지합니다. 프로젝트 고정, 수동 태그, `jev_model`이 우선합니다.
+- **잔량**: 어떤 provider의 잔량이 5% 미만이면 다른 provider에 여유가 있을 때 후보에서 뺍니다. 모두 부족하고 로컬 모델이 설정돼 있으며 비어 있으면, 메인 턴과 위임을 로컬 모델로 보냅니다(메인 턴 표시: `잔량 부족 → 로컬`, 잔량이 회복되면 클라우드로 복귀). 로컬을 쓸 수 없거나 잔량을 모르면 클라우드 후보를 전부 유지합니다. 프로젝트 고정, 수동 태그, `decision_model`이 우선합니다.
 - **정답률 우선**: 직접 시험한 [A/B 결과](https://github.com/gary3207/00.Model_AB_Test)를 24시간마다 읽어 Jev에 가장 먼저 보여 줍니다. 결과가 없는 모델은 AA 점수로 판단합니다. Jev에는 작업 난이도를 먼저 판단해, 쉬운 작업은 정답률이 충분한 모델 중 가장 싼 것(로컬 우선)을, 어렵거나 실수 비용이 큰 작업은 가장 정확한 것을 고르라고 지시합니다. 속도 비중은 가장 낮습니다. 로컬 모델의 결과 행 이름은 `local_ab_name`으로 지정합니다.
-- **비용 기준선**: `/jev report`의 비교 기준은 provider를 옮겨 다녀도 **세션이 처음 시작한 모델**입니다. 사용자가 `/model`로 직접 바꾸면 그 모델이 새 기준이 되고, 이어가기 판단도 새로 시작합니다.
+- **비용 기준선**: `/router report`의 비교 기준은 provider를 옮겨 다녀도 **세션이 처음 시작한 모델**입니다. 사용자가 `/model`로 직접 바꾸면 그 모델이 새 기준이 되고, 이어가기 판단도 새로 시작합니다.
 - **cache 비용 계산**: 실제 비용은 provider가 보고한 cache 토큰으로 계산합니다. cache 읽기는 입력가의 10%, cache 쓰기는 125%입니다(Anthropic 5분 TTL과 GPT-5.6+ 기준이며, AA에는 cache 가격이 없어 이 비율을 씁니다). 모델을 바꾼 턴의 첫 호출은 같은 모델이 cache를 유지했을 때와 비교한 손실을 `모델 전환 N턴에서 잃은 cache`로 따로 적습니다. 이 금액은 실제 비용에 이미 들어 있으므로 더하지 않습니다. 같은 provider 안의 모델 변경(예: Opus→Haiku)도 cache가 공유되지 않아 손실이 생깁니다.
 - **전환 비용 게이트 (0.6.2)**: Jev가 더 약한 모델(하향)을 골라도, 새 모델에 cache를 다시 쓰는 비용(입력가의 125%)을 `SWITCH_HORIZON`(5턴) 안의 절감으로 회수하지 못하면 현재 모델을 유지하고 표시줄에 `전환비용 유지`를 붙입니다. 절감 = 캐시에 담긴 토큰 × 입력가 차이 × 0.1(cache 읽기)로, 출력 가격은 뺍니다. 그래서 전환을 조금 덜 하는 쪽으로 기웁니다. 상향(더 강한 모델)은 품질 때문이므로 비용으로 막지 않습니다. 하위 에이전트 작업은 cache를 쓰지 않으므로 대상이 아닙니다. Jev에게 보내는 정보에는 전환 비용을 넣지 않고, Jev의 답을 받은 뒤 플러그인이 판단합니다.
 - **이어가기**: 직전 결정이 후보에서 빠졌다면(예: 잔량 부족) 이어가기 규칙 없이 Jev의 1순위를 따릅니다.
@@ -59,7 +59,7 @@ llm_request middleware
 
 ### 알아둘 점
 - **Hermes 비공개 내부에 의존합니다.** hook에는 agent가 전달되지 않아 `_collect_pre_llm_call_context` 프레임에서 찾습니다. 이 함수 이름이 바뀌면 위의 복귀 경로로 동작하며, Hermes가 hook에 agent를 넘겨주게 되면 `_find_agent`를 그 방식으로 바꿔야 합니다.
-- **provider를 옮길 때마다 시스템 프롬프트와 prompt cache가 새로 만들어집니다.** 이어가는 말은 모델을 유지하는 기존 규칙이 이 비용을 줄입니다. 자주 오가는지는 `/jev report`로 확인하세요. `모델 전환 N턴에서 잃은 cache` 줄이 그 비용입니다.
+- **provider를 옮길 때마다 시스템 프롬프트와 prompt cache가 새로 만들어집니다.** 이어가는 말은 모델을 유지하는 기존 규칙이 이 비용을 줄입니다. 자주 오가는지는 `/router report`로 확인하세요. `모델 전환 N턴에서 잃은 cache` 줄이 그 비용입니다.
 - **긴 대화 중간의 전환은 충분히 시험하지 않았습니다.** Anthropic의 서명된 thinking 블록과 Codex의 암호화된 reasoning 항목이 섞인 긴 기록, 도구 호출이 많이 쌓인 기록에서 전환하는 경우입니다.
 - **이미 떠 있는 Hermes에는 재시작 후 적용됩니다.** 플러그인 코드는 프로세스 시작 시 한 번 읽습니다.
 
@@ -67,7 +67,7 @@ llm_request middleware
 
 Jev가 로컬 모델을 고르는 것은 하위 에이전트 위임뿐입니다. 메인 대화가 로컬 모델로 실행되는 경우는 프로젝트 모델 고정(`local:<별칭>`)과 모든 구독 잔량이 5% 미만일 때이며, 두 경우 모두 Jev는 판단하지 않습니다.
 
-Hermes의 `model_aliases`에 llama-server 또는 Splash 모델을 등록하고 Jev Router의 `local_alias`로 지정합니다. 로컬 모델은 하나만 지정하며, Jev Router가 서버를 기동하거나 모델을 교체하지 않습니다. 현재 예시는 Muse Glimmer 1.5(`local-glimmer`, muse-inference 8081)입니다. 이전 기록의 Qwen4(Splash)와 GLM-5.3-Flash는 현재 기본 로컬 경로가 아닙니다.
+Hermes의 `model_aliases`에 llama-server 또는 Splash 모델을 등록하고 Decision Router의 `local_alias`로 지정합니다. 로컬 모델은 하나만 지정하며, Decision Router가 서버를 기동하거나 모델을 교체하지 않습니다. 현재 예시는 Muse Glimmer 1.5(`local-glimmer`, muse-inference 8081)입니다. 이전 기록의 Qwen4(Splash)와 GLM-5.3-Flash는 현재 기본 로컬 경로가 아닙니다.
 
 ```yaml
 model_aliases:
@@ -77,11 +77,11 @@ model_aliases:
     base_url: http://127.0.0.1:8081/v1
 plugins:
   entries:
-    jev-router:
+    decision-router:
       settings:
         local_alias: local-glimmer
 delegation:
-  backend: jev          # 없으면 로컬 위임을 포함한 하위 에이전트 라우팅 전체가 동작하지 않음
+  backend: decision          # 없으면 로컬 위임을 포함한 하위 에이전트 라우팅 전체가 동작하지 않음
 ```
 
 ### 한눈에 보기
@@ -90,7 +90,7 @@ delegation:
 
 | 상황 | 하위 에이전트 위임 | 메인 대화 |
 |---|---|---|
-| 프로젝트 고정, 수동 태그, `jev_model` | 지정한 모델 | 지정한 모델(로컬은 프로젝트 고정만 가능) |
+| 프로젝트 고정, 수동 태그, `decision_model` | 지정한 모델 | 지정한 모델(로컬은 프로젝트 고정만 가능) |
 | `L` 작업이고 테스트 명령이 있음 | 로컬 | 해당 없음 |
 | 모든 구독 잔량이 5% 미만 | 로컬 | 로컬(회복되면 클라우드로 복귀) |
 | 그 밖의 경우 | Jev가 클라우드와 로컬 중에서 선택(`L`은 클라우드만) | Jev가 클라우드 중에서 선택 |
@@ -104,11 +104,11 @@ delegation:
 | 테스트 명령이 있음 | 로컬 3회 실패 후 |
 | 테스트 명령이 없음 | 로컬 1회 실패 후 |
 
-올라간 뒤에는 구독 잔량이 부족해도 그 작업을 로컬로 되돌리지 않습니다. 실패는 자동으로 감지되지 않습니다. 부모가 결과를 검증해 실패로 기록하고 `jev_retry_of`로 재시도해야 횟수가 쌓입니다.
+올라간 뒤에는 구독 잔량이 부족해도 그 작업을 로컬로 되돌리지 않습니다. 실패는 자동으로 감지되지 않습니다. 부모가 결과를 검증해 실패로 기록하고 `decision_retry_of`로 재시도해야 횟수가 쌓입니다.
 
 ### 세부 규칙
 
-- **전제 조건**: 로컬 위임은 `delegation.backend: jev`일 때만 동작합니다. `default`이면 Hermes가 Jev를 호출하지 않으므로 `local_alias`를 저장해도 로컬로 가지 않습니다. 확인: `hermes config get delegation.backend`.
+- **전제 조건**: 로컬 위임은 `delegation.backend: decision`일 때만 동작합니다. `default`이면 Hermes가 Jev를 호출하지 않으므로 `local_alias`를 저장해도 로컬로 가지 않습니다. 확인: `hermes config get delegation.backend`.
 - **역할 분담**: 메인 대화(상위 모델)가 설계하고 검수하며, 로컬 모델은 설계가 끝난 구현만 맡습니다. `L` 작업의 `context`에는 작업 카드를 적습니다.
   ```text
   Files you may change: <경로>            (나머지는 읽기 전용)
@@ -117,17 +117,17 @@ delegation:
   Rules: 기존 동작·오류 처리 유지, 새 의존성과 허용 밖 파일 쓰기 금지
   Test command: <명령>                    (상위 모델이 먼저 쓴 테스트 또는 기존 테스트)
   ```
-- **위임 경로 `jev_tier`**: `L`은 설계·허용 파일·합격 기준·테스트가 확정된 검토 가능한 구현(여러 파일 포함)에 로컬을 우선합니다. `A`(기본)는 허용된 클라우드 모델과 로컬 모델 중에서 Jev가 선택합니다. 설계 미정·원인 분석·고위험 작업은 `A`입니다. 로컬이 사용 중이면 선택지에서 빠집니다. 모든 구독이 5% 미만이면 등급과 관계없이(테스트 명령이 없어도) Jev를 묻지 않고 로컬로 보냅니다.
+- **위임 경로 `decision_tier`**: `L`은 설계·허용 파일·합격 기준·테스트가 확정된 검토 가능한 구현(여러 파일 포함)에 로컬을 우선합니다. `A`(기본)는 허용된 클라우드 모델과 로컬 모델 중에서 Jev가 선택합니다. 설계 미정·원인 분석·고위험 작업은 `A`입니다. 로컬이 사용 중이면 선택지에서 빠집니다. 모든 구독이 5% 미만이면 등급과 관계없이(테스트 명령이 없어도) Jev를 묻지 않고 로컬로 보냅니다.
 - **부모 지침**: Jev 위임과 로컬 모델을 쓰는 새 세션에서는 부모가 코드를 고치기 전에 `L`로 넘길 수 있는 구현을 분리하도록 안내합니다. 한두 줄·설정값 수정은 직접 합니다. Ponytail의 최소 변경 원칙과 부모의 검증 책임은 그대로입니다.
-- **테스트 명령 필수**: `L` 카드의 `goal`·`context`에 `Test command: <명령>`(또는 `테스트 명령: <명령>`) 줄이 없으면 클라우드로 전환합니다. 수동 `#sub:<로컬>` 태그, 프로젝트 고정, 모든 구독이 5% 미만인 경우는 예외입니다. `A`에서 Jev가 로컬을 고를 때는 이 줄이 없어도 됩니다. 기존 `local_note`는 `jev_router_models action=options`에서 참고용으로 확인할 수 있습니다.
+- **테스트 명령 필수**: `L` 카드의 `goal`·`context`에 `Test command: <명령>`(또는 `테스트 명령: <명령>`) 줄이 없으면 클라우드로 전환합니다. 수동 `#sub:<로컬>` 태그, 프로젝트 고정, 모든 구독이 5% 미만인 경우는 예외입니다. `A`에서 Jev가 로컬을 고를 때는 이 줄이 없어도 됩니다. 기존 `local_note`는 `decision_router_models action=options`에서 참고용으로 확인할 수 있습니다.
 - **한 번에 1건 (대기열 없음)**: 로컬 서버는 한 번에 한 작업만 받습니다. `local_media_lock`, 위임 임대 또는 서버 상태(llama-server `/slots`, 404이면 Splash `/status`, 이것도 404이면 muse-inference로 보고 포트에 열린 연결)에서 사용 중·응답 없음이 확인되면 로컬을 제외합니다. 기다리지 않습니다: Jev 자동 배정은 클라우드 모델로 가고, `#sub:<로컬>`·로컬 고정은 `로컬 불가(사유)`로 거부합니다. 임대는 `subagent_stop`에서 해제되며, 시작 못 한 임대는 120초 뒤, 시작한 임대는 2시간 10분 뒤 만료됩니다.
 - **긴 입력**: 위임의 `goal`과 `context`를 설정된 로컬 서버의 `/tokenize`로 세고, `/slots`가 알려 준 빈 슬롯의 문맥 크기(Splash는 `/status`의 `maximum_context_tokens`, muse-inference는 `/v1/models`의 `context_length`이며 `/tokenize`가 없어 UTF-8 바이트 수를 토큰 수 상한으로 씀)에서 8,192토큰을 뺀 값을 입력 예산으로 씁니다. Glimmer 슬롯이 1,000,192토큰이라면 입력 예산은 **992,000토큰**입니다. 이를 넘거나 확인할 수 없으면 `L`에서도 로컬을 제외하고, `#sub:glimmer`로 명시했다면 이유와 함께 거부합니다. 여유분은 시스템 프롬프트·도구·출력용이며 출력 상한은 아닙니다. 위임 후 읽는 파일·도구 결과·누적 이력은 사전에 측정할 수 없습니다.
-- **검증·승격**: 부모가 테스트와 허용 파일 범위를 독립적으로 확인하고, 결과 라벨의 `Jev-ID`를 `jev_router_models action=task_verify`에 `attempt_id`와 `passed`로 기록합니다. 실패하면 같은 카드와 실패 근거를 넘기면서 `jev_retry_of`에 직전 ID를 지정합니다. 로컬 시도 3회(최초 1회 + 재시도 최대 2회)가 실패하면 `A`로 상향합니다. 테스트 명령이 없는 작업은 1회 실패로 상향합니다. 상향 이후에는 해당 작업에서 실패한 모델들을 후보에서 제외하며, 후보가 없으면 중단합니다. 로컬을 쓸 수 없어서 클라우드로 배정된 건은 로컬 실패로 세지 않습니다. 사용자의 답이 필요한 `NEEDS_INPUT`도 실패가 아닙니다. 파일 범위와 테스트 합격 여부는 부모가 판단합니다.
-- **재시도·업그레이드**: 기존 `jev_tier: F` 호출은 `A`로 바꾸고, 플러그인을 다시 로드한 뒤 새 세션에서 사용합니다. 추적할 수 없는 L은 로컬로 보내지 않습니다. 타임아웃이나 백그라운드 완료에 `Jev-ID`가 빠지면 `jev_router_models action=task_attempts`에 원래 `goal`을 넣어 현재 세션에서 찾습니다. 자식이 질문했거나 Hermes가 실행 전에 거부했으면 각각 `task_verify`에 `disposition: needs_input` 또는 `not_started`를 기록합니다. `goal`은 유지하고 답변·보완 정보는 `context`에 넣어 최신 ID로 재개합니다. 두 경우 모두 실패 횟수와 모델 제외 목록을 그대로 유지합니다. 재시도에 `#sub:`나 `jev_model`을 함께 쓰면 거부합니다.
-- **최근 7일 지표**: `/jev` 및 `/jev report 7d`에서 기록된 위임 시도 수(재시도 포함), `L` 비율, 검증된 첫 로컬 시도의 합격률을 봅니다. 미검증, 판정 없이 재개된 시도, 첫 시도 여부를 알 수 없는 이전 L 기록은 따로 표시합니다. `local_done`의 자식 종료 상태는 합격률에 쓰지 않습니다.
+- **검증·승격**: 부모가 테스트와 허용 파일 범위를 독립적으로 확인하고, 결과 라벨의 `Route-ID`를 `decision_router_models action=task_verify`에 `attempt_id`와 `passed`로 기록합니다. 실패하면 같은 카드와 실패 근거를 넘기면서 `decision_retry_of`에 직전 ID를 지정합니다. 로컬 시도 3회(최초 1회 + 재시도 최대 2회)가 실패하면 `A`로 상향합니다. 테스트 명령이 없는 작업은 1회 실패로 상향합니다. 상향 이후에는 해당 작업에서 실패한 모델들을 후보에서 제외하며, 후보가 없으면 중단합니다. 로컬을 쓸 수 없어서 클라우드로 배정된 건은 로컬 실패로 세지 않습니다. 사용자의 답이 필요한 `NEEDS_INPUT`도 실패가 아닙니다. 파일 범위와 테스트 합격 여부는 부모가 판단합니다.
+- **재시도·업그레이드**: 기존 `decision_tier: F` 호출은 `A`로 바꾸고, 플러그인을 다시 로드한 뒤 새 세션에서 사용합니다. 추적할 수 없는 L은 로컬로 보내지 않습니다. 타임아웃이나 백그라운드 완료에 `Route-ID`가 빠지면 `decision_router_models action=task_attempts`에 원래 `goal`을 넣어 현재 세션에서 찾습니다. 자식이 질문했거나 Hermes가 실행 전에 거부했으면 각각 `task_verify`에 `disposition: needs_input` 또는 `not_started`를 기록합니다. `goal`은 유지하고 답변·보완 정보는 `context`에 넣어 최신 ID로 재개합니다. 두 경우 모두 실패 횟수와 모델 제외 목록을 그대로 유지합니다. 재시도에 `#sub:`나 `decision_model`을 함께 쓰면 거부합니다.
+- **최근 7일 지표**: `/router` 및 `/router report 7d`에서 기록된 위임 시도 수(재시도 포함), `L` 비율, 검증된 첫 로컬 시도의 합격률을 봅니다. 미검증, 판정 없이 재개된 시도, 첫 시도 여부를 알 수 없는 이전 L 기록은 따로 표시합니다. `local_done`의 자식 종료 상태는 합격률에 쓰지 않습니다.
 - **시범 운영 결과 (2026-12-16·19)**: 설계가 끝난 1~3파일 작업 12건에서 [Qwen4](Jev_Local_Pilot_20261216.md)와 Glimmer는 모두 첫 시도 11/12, 로컬 재시도 후 12/12였습니다. 별도의 어려운 Glimmer 시험 3건은 기능 테스트 3/3, 편집 범위까지 포함하면 2/3이었습니다. 명세가 고정된 5파일 작업은 통과했지만, 원인 분석 문항은 범위 밖 임시 스크립트를 작성해 상위 모델로 넘겼습니다. 이 시험은 운영의 자동 배정률이나 5파일 이상 작업 전반의 신뢰도를 입증하지 않습니다.
 
-로컬 모델은 위임 시작 전에만 선택합니다. 실행 중 다른 모델이 실패해도 `delegation.fallback_providers`에서 로컬로 돌아가지는 않습니다. `Jev-ID`가 있는 위임은 실행 중 다른 모델로 바뀌지 않습니다. 다른 위임에서는 설정된 클라우드 폴백을 유지합니다.
+로컬 모델은 위임 시작 전에만 선택합니다. 실행 중 다른 모델이 실패해도 `delegation.fallback_providers`에서 로컬로 돌아가지는 않습니다. `Route-ID`가 있는 위임은 실행 중 다른 모델로 바뀌지 않습니다. 다른 위임에서는 설정된 클라우드 폴백을 유지합니다.
 
 임대가 막지 못하는 경우가 있습니다. (1) 위임 밖에서 같은 로컬 서버를 쓰는 대화(세션 모델을 직접 `local-glimmer`로 고른 대화)나 Kanban 작업은 임대를 잡지 않습니다. 그 대화가 응답 사이에 쉬는 동안에는 서버가 비어 보여 위임이 들어갈 수 있고, 이후 두 요청은 서버 안에서 차례를 기다립니다. (2) 임대 파일의 확인·기록은 프로세스 사이에서 원자적이지 않으므로, Desktop과 gateway가 같은 순간에 로컬을 잡으면 드물게 둘 다 들어갈 수 있습니다. 동시 요청은 느려질 수 있으며, 안전한 동작을 보장하지 않습니다.
 
@@ -148,7 +148,7 @@ Jev 판단을 건너뛰고 사용자가 고른 모델로 작업할 때 `#` 태�
 
 **동작**
 - 메인: 태그가 있으면 Jev를 묻지 않고 그 모델로 이번 턴을 실행합니다. 라벨은 `⚙️ <모델> · 수동 #<이름>`입니다.
-- 서브(클라우드): Jev를 묻지 않고 그 모델로 위임합니다. 라벨은 `jev: 수동 선택 #sub:<이름>`입니다.
+- 서브(클라우드): Jev를 묻지 않고 그 모델로 위임합니다. 라벨은 `router: 수동 선택 #sub:<이름>`입니다.
 - 서브(로컬): 서버가 유휴 상태이고 입력 예산 안이면 바로 위임합니다. 라벨은 `로컬(수동 #sub:<이름>)`입니다.
 
 **거부되는 경우 (사용자에게 이유를 보여 줍니다)**
@@ -166,20 +166,20 @@ Jev 판단을 건너뛰고 사용자가 고른 모델로 작업할 때 `#` 태�
 ## 구성
 
 ```
-source/jev-router/
-  plugin.yaml, __init__.py   도구 1개, hook 3개, middleware, delegation backend, /jev, Skill 등록
-  jev.py                     Jev HTTP 클라이언트(키는 Authorization 헤더로만 전송, 오류에 응답 본문을 남기지 않음)
+source/decision-router/
+  plugin.yaml, __init__.py   도구 1개, hook 3개, middleware, delegation backend, /router, Skill 등록
+  decision.py                     Jev HTTP 클라이언트(키는 Authorization 헤더로만 전송, 오류에 응답 본문을 남기지 않음)
   policy.py                  Jev 질문, 메인 턴 판단 규칙, 하위 작업 선택 (네트워크·Hermes 의존 없음)
   router.py                  허용 목록 검증·저장, AA 이름 매핑·강도 순 정렬·가격, Jev 선택지, 위젯 렌더링
   report.py                  usage.jsonl 리포트 (단독 실행 가능: python3 report.py --window 7d)
   widget.html                허용 모델 체크 화면 템플릿
-  projects-widget.html       Jev 라우팅 제외 프로젝트 선택 화면
+  projects-widget.html       라우팅 제외 프로젝트 선택 화면
   pins-widget.html           프로젝트별 모델 고정 화면
-  skills/jev-model-router/   번들 Skill
+  skills/decision-model-router/   번들 Skill
   tests/                     단위 테스트 (provider 전환 포함)
 source/pilot/                           로컬 위임 시범 운영(작업 카드·숨은 테스트·검증 실행기·결과)
-source/jev-router-live-check.py          실제 Hermes 런타임 점검 스크립트
-source/jev-router-cross-provider-check.py  provider 전환 실사용 점검(진짜 계정·Jev 키로 턴 2회 실행)
+source/decision-router-live-check.py          실제 Hermes 런타임 점검 스크립트
+source/decision-router-cross-provider-check.py  provider 전환 실사용 점검(진짜 계정·Jev 키로 턴 2회 실행)
 ```
 
 API 키, Hermes 설정, 대화 DB, 허용 목록(`candidates.json`), 사용 기록은 저장소에 포함하지 않습니다.
@@ -190,49 +190,49 @@ API 키, Hermes 설정, 대화 DB, 허용 목록(`candidates.json`), 사용 기�
 - Hermes, Git을 설치합니다. GitHub CLI를 사용하거나 저장소에 변경을 푸시하려면 GitHub CLI도 설치하고, 계정으로 `gh auth login`과 `gh auth setup-git`을 실행합니다. 이 저장소는 공개 저장소입니다.
 - 쓰려는 모델 provider를 Hermes에 로그인합니다(`hermes model` 또는 `hermes auth`). 허용 모델은 **이 단계에서 인증한 provider 안에서만** 고를 수 있습니다.
 - `$HERMES_HOME/.env`에 키를 넣습니다. 편집기로 직접 넣고, 채팅에는 붙여 넣지 않습니다.
-  - `TYPESAFE_API_KEY=...`: Jev 키입니다(console.typesafe.ai/keys). 없으면 라우팅하지 않고 원래 모델로 실행합니다. OpenRouter를 거치려면 `hermes config set plugins.entries.jev-router.settings.route openrouter`를 실행하고 `OPENROUTER_API_KEY`를 사용합니다.
+  - `TYPESAFE_API_KEY=...`: Jev 키입니다(console.typesafe.ai/keys). 없으면 라우팅하지 않고 원래 모델로 실행합니다. OpenRouter를 거치려면 `hermes config set plugins.entries.decision-router.settings.route openrouter`를 실행하고 `OPENROUTER_API_KEY`를 사용합니다.
   - `AA_API_KEY=...`: Artificial Analysis 무료 키입니다. **메인 턴 라우팅에는 필수**입니다. AA 점수로 모델을 약한 것부터 강한 것 순으로 정렬해야 하기 때문입니다. 하위 작업은 키가 없어도 잔량 정보만으로 동작합니다.
 
 ### 2. 플러그인 설치·활성화
 ```text
-hermes plugins install gary3207/00.Jev_Router/source/jev-router --enable
+hermes plugins install gary3207/00.Decision_Router/source/decision-router --enable
 hermes plugins list --plain --no-bundled
 ```
 특정 버전을 재현하려면 `--ref <commit SHA>`를 붙입니다. 같은 이름의 플러그인이 이미 있으면 먼저 차이를 확인하세요. 무조건 `--force`로 덮어쓰지 않습니다. 0.4.x에서 쓰던 Jev MCP 서버는 더 이상 필요하지 않습니다.
 
 ### 3. 허용 모델 선택 (사용자 결정)
-**새 세션**을 열고 `jev-model-router 설정해줘`라고 요청합니다.
+**새 세션**을 열고 `decision-model-router 설정해줘`라고 요청합니다.
 - 데스크톱 앱에서는 채팅 안에 체크박스 선택 화면이 나타납니다. 허용할 모델만 체크하고 **저장**을 누르면 됩니다. 버튼이 "저장 요청 전송됨 ✓"으로 바뀌면 전달된 것입니다.
-- 선택 화면 파일은 현재 대화 작업 폴더의 `.jev-router/`(Git 무시 처리)에 만들어집니다. Hermes 데스크톱은 작업 폴더 밖의 HTML을 채팅 안에 띄우지 않고 파일 카드로만 보여 주며, 옆 미리보기 창에서는 저장할 수 없습니다.
+- 선택 화면 파일은 현재 대화 작업 폴더의 `.decision-router/`(Git 무시 처리)에 만들어집니다. Hermes 데스크톱은 작업 폴더 밖의 HTML을 채팅 안에 띄우지 않고 파일 카드로만 보여 주며, 옆 미리보기 창에서는 저장할 수 없습니다.
 - 메신저나 CLI에서는 clarify 다중 선택으로 고릅니다.
-- 로컬 모델은 허용 목록이 아니라 Hermes `model_aliases` 중 `model`·`base_url`(custom 엔드포인트)이 있는 항목에서 하나를 고릅니다. 선택 창의 "로컬 모델" 항목이나 `/jev model`로 바꾸면 `local_alias` 설정에 저장되며, 서브 에이전트 위임과 모든 구독 잔량이 5% 미만인 메인 턴에 쓰입니다.
-- 저장할 때 이 환경에서 인증된 모델 목록과 대조해 검증합니다. 저장 위치는 `$HERMES_HOME/jev-router/candidates.json`이며 프로필별로 따로 저장됩니다.
-- 선택 화면은 저장 후에도 다시 열 수 있습니다. 채팅에 `Jev 허용 모델 다시 고르기`라고 요청하거나 `/jev model`을 사용합니다.
-- 특정 프로젝트를 제외하려면 채팅에 `Jev 라우팅 제외 프로젝트 선택해줘`라고 요청하고 프로젝트를 체크해 저장합니다. 등록된 프로젝트를 프로필별로 선택하며, 제외된 프로젝트의 메인 대화는 기존 모델을 유지하고 하위 에이전트는 기본 위임 경로를 사용합니다. 프로젝트 판별에 실패하면 안전을 위해 해당 호출의 Jev 라우팅을 건너뜁니다.
-- 특정 프로젝트를 한 모델로 고정하려면 채팅에 `Jev 프로젝트 모델 고정해줘`라고 요청하고, 프로젝트마다 모델을 골라 저장합니다. 고정된 프로젝트의 메인 대화와 하위 에이전트는 그 모델로만 실행됩니다(Jev·`#이름`/`#sub:` 태그·잔량·로컬 모델 무시, 하위 에이전트 대체 경로 없음). 고를 수 있는 모델은 등록된 로컬 모델(`model_aliases`) 전부와 Jev 허용 모델입니다. 로컬 모델을 고정하면 메인 대화도 그 로컬 엔드포인트로 전환되고, 하위 에이전트는 로컬 서버가 사용 중이거나 문맥 한도를 넘으면 다른 모델로 옮기지 않고 거부합니다. 한 프로젝트는 제외 또는 고정 중 하나만 적용되며, 나중에 저장한 쪽이 이깁니다. 메인 대화 고정은 메인 라우팅이 켜져 있어야(`/jev on`), 하위 에이전트 고정은 `delegation.backend: jev`여야 적용됩니다.
+- 로컬 모델은 허용 목록이 아니라 Hermes `model_aliases` 중 `model`·`base_url`(custom 엔드포인트)이 있는 항목에서 하나를 고릅니다. 선택 창의 "로컬 모델" 항목이나 `/router model`로 바꾸면 `local_alias` 설정에 저장되며, 서브 에이전트 위임과 모든 구독 잔량이 5% 미만인 메인 턴에 쓰입니다.
+- 저장할 때 이 환경에서 인증된 모델 목록과 대조해 검증합니다. 저장 위치는 `$HERMES_HOME/decision-router/candidates.json`이며 프로필별로 따로 저장됩니다.
+- 선택 화면은 저장 후에도 다시 열 수 있습니다. 채팅에 `라우터 허용 모델 다시 고르기`라고 요청하거나 `/router model`을 사용합니다.
+- 특정 프로젝트를 제외하려면 채팅에 `라우팅 제외 프로젝트 선택해줘`라고 요청하고 프로젝트를 체크해 저장합니다. 등록된 프로젝트를 프로필별로 선택하며, 제외된 프로젝트의 메인 대화는 기존 모델을 유지하고 하위 에이전트는 기본 위임 경로를 사용합니다. 프로젝트 판별에 실패하면 안전을 위해 해당 호출의 Jev 라우팅을 건너뜁니다.
+- 특정 프로젝트를 한 모델로 고정하려면 채팅에 `라우터 프로젝트 모델 고정해줘`라고 요청하고, 프로젝트마다 모델을 골라 저장합니다. 고정된 프로젝트의 메인 대화와 하위 에이전트는 그 모델로만 실행됩니다(Jev·`#이름`/`#sub:` 태그·잔량·로컬 모델 무시, 하위 에이전트 대체 경로 없음). 고를 수 있는 모델은 등록된 로컬 모델(`model_aliases`) 전부와 Jev 허용 모델입니다. 로컬 모델을 고정하면 메인 대화도 그 로컬 엔드포인트로 전환되고, 하위 에이전트는 로컬 서버가 사용 중이거나 문맥 한도를 넘으면 다른 모델로 옮기지 않고 거부합니다. 한 프로젝트는 제외 또는 고정 중 하나만 적용되며, 나중에 저장한 쪽이 이깁니다. 메인 대화 고정은 메인 라우팅이 켜져 있어야(`/router on`), 하위 에이전트 고정은 `delegation.backend: decision`여야 적용됩니다.
 
 ### 4. 켜기
 ```text
-/jev setup
-/jev doctor
+/router setup
+/router doctor
 ```
-`/jev setup`은 다음을 처리합니다.
+`/router setup`은 다음을 처리합니다.
 - Jev 시험 호출
-- 메인 턴 라우팅 켜기(`plugins.entries.jev-router.settings.enabled`)
-- `delegation.backend: jev` 설정. 현재 세션은 다음 턴부터, 다른 세션은 `/new` 이후부터 적용됩니다.
+- 메인 턴 라우팅 켜기(`plugins.entries.decision-router.settings.enabled`)
+- `delegation.backend: decision` 설정. 현재 세션은 다음 턴부터, 다른 세션은 `/new` 이후부터 적용됩니다.
 
-하위 에이전트 라우팅만 켜려면 Mac 터미널에서 `hermes config set delegation.backend jev`를 실행합니다(새 세션부터 적용). 현재 Hermes에는 `/delegation` 명령이 없습니다(Desktop에서 `unsupported_command`). 이전 기록·문서의 `/delegation jev`, `/delegation jev --now`, `/delegation default` 안내는 무시하세요.
+하위 에이전트 라우팅만 켜려면 Mac 터미널에서 `hermes config set delegation.backend decision`를 실행합니다(새 세션부터 적용). 현재 Hermes에는 `/delegation` 명령이 없습니다(Desktop에서 `unsupported_command`). 이전 기록·문서의 `/delegation jev`, `/delegation jev --now`, `/delegation default` 안내는 무시하세요.
 
 끄는 방법은 다음과 같습니다.
-- 메인 턴 라우팅: `/jev off`
+- 메인 턴 라우팅: `/router off`
 - 하위 에이전트 라우팅: `hermes config set delegation.backend default`
 
-현재 상태 확인: `/jev doctor` 또는 `hermes config get delegation.backend`, `hermes config get plugins.entries.jev-router.settings`.
+현재 상태 확인: `/router doctor` 또는 `hermes config get delegation.backend`, `hermes config get plugins.entries.decision-router.settings`.
 
 ### 5. 매일 리포트 (선택)
 ```text
-mkdir -p ~/.hermes/scripts && cp ~/.hermes/plugins/jev-router/report.py ~/.hermes/scripts/jev_report.py
-hermes cron create "0 21 * * *" --name jev-report --no-agent --script jev_report.py --deliver origin --failure-deliver local
+mkdir -p ~/.hermes/scripts && cp ~/.hermes/plugins/decision-router/report.py ~/.hermes/scripts/router_report.py
+hermes cron create "0 21 * * *" --name router-report --no-agent --script router_report.py --deliver origin --failure-deliver local
 ```
 리포트는 라우팅 기록이 없는 날에도 출력되므로, 출력이 없으면 cron이 멈춘 것으로 볼 수 있습니다.
 
@@ -242,7 +242,7 @@ hermes cron create "0 21 * * *" --name jev-report --no-agent --script jev_report
   anthropic/claude-opus-5-5: AA[Claude Opus 5.5] effort low/medium/high/xhigh별 종합 -/51.2/-/-, 엔지니어링 -/53.7/-/- | $4/$20/Mtok | 잔량 Current session 32% 남음
   ```
   메인 턴에서는 약한 모델부터 강한 모델 순으로 나열합니다. AA가 해당 effort의 점수를 공개하지 않았으면 `-`로 표시합니다. Jev는 종합 점수만 보지 않고, 코딩·디버깅에는 코딩·엔지니어링, 도구 자동화에는 자동화처럼 작업에 맞는 평가 항목을 비교합니다.
-- **메인 턴**: 사용자 메시지(최대 2000자)와 직전 사용자 메시지 2개를 보냅니다(`/jev context off`로 끌 수 있음). 어시스턴트 응답, 도구 결과, 파일 내용은 보내지 않습니다. 질문은 다음 4가지입니다.
+- **메인 턴**: 사용자 메시지(최대 2000자)와 직전 사용자 메시지 2개를 보냅니다(`/router context off`로 끌 수 있음). 어시스턴트 응답, 도구 결과, 파일 내용은 보내지 않습니다. 질문은 다음 4가지입니다.
   - 모델 선택(choice)
   - effort 점수(score)
   - 이어가는 말인지(noul)
@@ -251,8 +251,8 @@ hermes cron create "0 21 * * *" --name jev-report --no-agent --script jev_report
 - **AA 벤치마크와 잔량**: 시간이 오래 걸리지 않게 캐시에서만 읽습니다.
   - AA 벤치마크는 24시간, 잔량(`hermes usage --json`)은 5분 동안 캐시합니다.
   - 캐시가 만료되면 이전 값을 먼저 쓰고, 새 값은 백그라운드에서 가져옵니다.
-  - 허용 모델을 저장할 때(선택 창, `/jev model`) 새로 고른 모델(로컬 포함)의 AA 점수가 캐시에 없으면, 24시간을 기다리지 않고 바로 다시 받아옵니다. 결과는 저장 응답에 표시됩니다.
-  - 평가별 점수(`aa-extra.json`)는 자동 수집하지 않습니다. 요청 시 저장소 루트에서 `python3 source/aa_refresh/fetch_leaderboard.py`로 FrontierCode 2.0, Terminal-Bench 4.1, AutomationBench 점수를 갱신할 수 있습니다. 기존 파일은 백업하며, 수집 절차와 대체 경로는 [번들 스킬](source/jev-router/skills/jev-model-router/SKILL.md#extra-per-evaluation-scores-refresh-only-when-the-user-asks)을 참고하세요.
+  - 허용 모델을 저장할 때(선택 창, `/router model`) 새로 고른 모델(로컬 포함)의 AA 점수가 캐시에 없으면, 24시간을 기다리지 않고 바로 다시 받아옵니다. 결과는 저장 응답에 표시됩니다.
+  - 평가별 점수(`aa-extra.json`)는 자동 수집하지 않습니다. 요청 시 저장소 루트에서 `python3 source/aa_refresh/fetch_leaderboard.py`로 FrontierCode 2.0, Terminal-Bench 4.1, AutomationBench 점수를 갱신할 수 있습니다. 기존 파일은 백업하며, 수집 절차와 대체 경로는 [번들 스킬](source/decision-router/skills/decision-model-router/SKILL.md#extra-per-evaluation-scores-refresh-only-when-the-user-asks)을 참고하세요.
 - **effort 적용 방식**
   - Codex(`openai-codex`, Responses API): `reasoning.effort`
   - Anthropic: adaptive thinking이면 `output_config.effort`, budget 방식이면 `budget_tokens`. thinking을 지원하지 않는 haiku(5.5 미만)는 thinking을 끕니다. `max_tokens`는 바꾼 모델의 상한으로 줄입니다.
@@ -260,15 +260,15 @@ hermes cron create "0 21 * * *" --name jev-report --no-agent --script jev_report
 
 ## 테스트
 ```text
-python3 -m unittest discover -s source/jev-router/tests -v
-hermes plugins validate source/jev-router
-HERMES_HOME=$(mktemp -d) <hermes python> -I -c "import sys,runpy; sys.path.insert(0,'<hermes-agent>'); import hermes_bootstrap; runpy.run_path('source/jev-router-live-check.py')"
+python3 -m unittest discover -s source/decision-router/tests -v
+hermes plugins validate source/decision-router
+HERMES_HOME=$(mktemp -d) <hermes python> -I -c "import sys,runpy; sys.path.insert(0,'<hermes-agent>'); import hermes_bootstrap; runpy.run_path('source/decision-router-live-check.py')"
 ```
 `<hermes python>`과 `<hermes-agent>`는 `hermes --print-runtime-command python` 출력에 나오는 경로입니다.
 
 provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만들어 턴을 실행하므로 소량의 토큰을 씁니다.
 ```text
-<hermes python> -I source/jev-router-cross-provider-check.py [provider/모델]   # 기본: anthropic/claude-opus-5-5
+<hermes python> -I source/decision-router-cross-provider-check.py [provider/모델]   # 기본: anthropic/claude-opus-5-5
 ```
 출력의 `provider`·`model`·`api_mode`가 시작 값과 달라지면 전환된 것입니다. 데스크톱·CLI의 채팅은 이미 떠 있는 Hermes 프로세스에서 돌기 때문에, 이 방식은 플러그인을 고친 뒤 재시작 없이 확인할 수 있습니다.
 
@@ -286,6 +286,7 @@ provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만�
 ## 변경 이력
 | 버전 | 내용 |
 |---|---|
+| 0.21.0 | 이름을 Jev Router에서 Decision Router로 변경(동작 변화 없음): 저장소 `00.Decision_Router`, 플러그인·데이터 폴더 `decision-router`, 위임 backend `decision`, 명령 `/router`(`/jev`도 계속 동작), 도구 `decision_router_models`, 위임 항목 `decision_model`·`decision_tier`·`decision_retry_of`, `Route-ID`. 외부 API 이름인 Jev와 사용 기록의 필드 이름은 그대로 |
 | 0.20.2 | 잔량 부족 기준을 10% 미만에서 5% 미만으로 변경(provider 제외와 로컬 전환에 공통 적용). |
 | 0.20.1 | 잔량 부족 기준을 20% 미만에서 10% 미만으로 변경(provider 제외와 로컬 전환에 공통 적용). |
 | 0.20.0 | 직접 시험한 A/B 결과를 우선 참고(없는 모델은 AA). Jev 지시를 "난이도 먼저 판단, 정답률이 충분한 것 중 가장 싼 모델, 속도 비중 최소"로 변경. `A` 위임 선택지에 로컬 모델 추가. 모든 구독이 20% 미만이면 위임과 메인 턴을 로컬로 보내고 회복 시 복귀. `local_ab_name` 설정 추가. muse-inference 로컬 서버 지원 포함. |

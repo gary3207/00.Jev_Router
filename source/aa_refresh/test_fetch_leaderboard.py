@@ -43,7 +43,7 @@ class FetchLeaderboardTest(unittest.TestCase):
     def test_default_path_uses_hermes_home(self):
         rows = [{"release": {"slug": "demo"}, "scores": {"frontiercode-2-0": 0.42}}]
         with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "jev-router"
+            dest = Path(tmp) / "decision-router"
             dest.mkdir()
             with patch.dict(os.environ, {"HERMES_HOME": tmp}), \
                     patch.object(fl.urllib.request, "urlopen", return_value=io.BytesIO(page(rows).encode())):

@@ -17,7 +17,7 @@
   .jr .warn { border-left-color: #d97706; background: color-mix(in srgb, #d97706 10%, transparent); }
 </style>
 <div class="jr">
-  <h3>jev-router 사용 허용 모델</h3>
+  <h3>decision-router 사용 허용 모델</h3>
   <div class="muted" id="intro"></div>
   <div id="msg"></div>
   <div class="bar">
@@ -89,7 +89,7 @@
     const b = e.target, show = (t, busy) => { b.textContent = t; b.disabled = busy; };
     if (!window.hermes) { show("채팅 안 위젯에서만 저장됩니다", false); return; }  // side preview pane has no hermes.send
     show("저장 요청 중…", true);
-    window.hermes.send("jev-router save " + JSON.stringify(Object.keys(F.local).length ? { candidates, local_alias: localAlias } : { candidates })).then(a => a && a.ok ? show("저장 요청 전송됨 ✓", true) : show("전송 실패(" + (a && a.error) + ") · 다시 저장", false));
+    window.hermes.send("decision-router save " + JSON.stringify(Object.keys(F.local).length ? { candidates, local_alias: localAlias } : { candidates })).then(a => a && a.ok ? show("저장 요청 전송됨 ✓", true) : show("전송 실패(" + (a && a.error) + ") · 다시 저장", false));
   });
   count();
 })();

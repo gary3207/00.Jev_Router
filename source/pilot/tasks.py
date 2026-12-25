@@ -1,4 +1,4 @@
-"""Pilot task cards for 'frontier designs, local Qwen4 implements' (jev-router stage 2).
+"""Pilot task cards for 'frontier designs, local Qwen4 implements' (decision-router stage 2).
 
 Each task: the designer (frontier) fixes the interface and writes visible tests first; hidden tests stay out of the
 workspace until verification, to catch code fitted to the visible tests.

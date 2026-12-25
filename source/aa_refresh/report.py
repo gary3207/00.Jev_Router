@@ -1,5 +1,5 @@
-"""Render the JEV model-selection HTML report from AA data already collected (no network).
-Usage: report.py <merged.json> <jev-router dir> <out.html> <collected-at text>"""
+"""Render the model-selection HTML report from AA data already collected (no network).
+Usage: report.py <merged.json> <decision-router dir> <out.html> <collected-at text>"""
 import html
 import json
 import sys
@@ -116,15 +116,15 @@ UNVER = """
 """
 
 pages = sorted({u for v in merged["pages"].values() for u in v})
-doc = f"""<!doctype html><html lang=ko><meta charset=utf-8><title>JEV 모델 재선정 {collected[:10]}</title><style>{CSS}</style><body>
-<h1>JEV router 후보 모델 재선정 — AA 근거 자료</h1>
+doc = f"""<!doctype html><html lang=ko><meta charset=utf-8><title>모델 재선정 {collected[:10]}</title><style>{CSS}</style><body>
+<h1>Decision Router 후보 모델 재선정 — AA 근거 자료</h1>
 <p class=s>수집 시각: {e(collected)} · 기준 effort: Medium(세션 기본값) · 1차 출처: <a href="{AA}">Artificial Analysis</a>
 (비교 페이지 aside repl 직접 판독 + AA API 캐시 aa-cache.json, {e(sys.argv[5] if len(sys.argv) > 5 else '')}) · 개인 비상업 용도</p>
 <h2>1. 현재 상태</h2><ul>
 <li>현재 허용 모델(8): {', '.join(sorted(e(a) for a in allowed))}</li>
 <li>구독 잔량: {quota('openai-codex')}<br>{quota('anthropic')}</li>
 <li>이 환경에서 쓸 수 있는 신규 모델: openai-codex <code>gpt-6.2-sol</code>, <code>gpt-6.2-astra</code> · anthropic <code>claude-fable-5-2</code>
-(이외 목록은 <code>jev_router_models action=available</code>)</li></ul>
+(이외 목록은 <code>decision_router_models action=available</code>)</li></ul>
 <h2>2. Provider별 후보 비교 (Medium)</h2>
 <p class=s>Intelligence/Engineering/가격/과제당 비용/속도는 AA API, 평가별 점수는 AA 비교 페이지(직접 판독). 굵은 값이 종합 지수.</p>
 <h3>openai-codex (ChatGPT {e((usage.get('openai-codex') or {}).get('plan') or '')})</h3>{table('openai-codex')}

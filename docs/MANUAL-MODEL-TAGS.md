@@ -1,4 +1,4 @@
-# 수동 모델 선택 태그 가이드 (jev-router 0.15.0)
+# 수동 모델 선택 태그 가이드 (decision-router 0.15.0)
 
 > English: [MANUAL-MODEL-TAGS.en.md](MANUAL-MODEL-TAGS.en.md)
 
@@ -26,7 +26,7 @@ Jev가 고르는 모델 대신 내가 고른 모델로 작업하고 싶을 때 `
 
 - 위임 작업의 목표(goal)나 컨텍스트(context) 어디에 있어도 인식합니다.
 - 현재 로컬 태그는 `#sub:glimmer`입니다(`local_alias: local-glimmer`). 예전 `#sub:qwen4`, `#sub:flash`, `#sub:glm53`은 현재 로컬 별칭에 해당하지 않습니다. 일반적인 로컬 우선 위임은 수동 태그 대신 [위임 경로 안내](../README.md#로컬-모델-위임-하위-에이전트-전용)를 따릅니다.
-- 서브 태그는 `delegation.backend: jev`일 때만 동작합니다. `default`이면 태그를 포함해 Jev가 위임을 보지 않습니다. 켜기: `/jev setup` 또는 Mac에서 `hermes config set delegation.backend jev`(`/delegation` 명령은 현재 Hermes에 없음).
+- 서브 태그는 `delegation.backend: decision`일 때만 동작합니다. `default`이면 태그를 포함해 Jev가 위임을 보지 않습니다. 켜기: `/router setup` 또는 Mac에서 `hermes config set delegation.backend decision`(`/delegation` 명령은 현재 Hermes에 없음).
 
 ## 2. 이름 규칙
 
@@ -43,7 +43,7 @@ Jev가 고르는 모델 대신 내가 고른 모델로 작업하고 싶을 때 `
 | 상황 | 결과 | 라벨 |
 |---|---|---|
 | 메인 `#gpt-6-sol` | 이번 턴을 GPT-6 Sol로 실행, Jev 미호출 | `⚙️ gpt-6-sol · … · 수동 #gpt-6-sol` |
-| 서브 `#sub:claude-haiku-5-5` | 해당 클라우드 모델로 위임, Jev 미호출 | `jev: 수동 선택 #sub:claude-haiku-5-5` |
+| 서브 `#sub:claude-haiku-5-5` | 해당 클라우드 모델로 위임, Jev 미호출 | `router: 수동 선택 #sub:claude-haiku-5-5` |
 | 서브 `#sub:glimmer`, 로컬 서버 유휴·입력 예산 이내 | Glimmer로 위임, Jev 미호출 | `로컬(수동 #sub:glimmer)` |
 
 ## 4. 거부되는 경우
@@ -70,11 +70,11 @@ Jev가 고르는 모델 대신 내가 고른 모델로 작업하고 싶을 때 `
 
 ## 6. 점검 방법
 
-플러그인 변경 후에는 그 대화를 처리하는 프로세스를 재시작해야 합니다. 현재 Mac 환경에서는 Desktop 대화와 `hermes chat -q`가 gateway를 거치므로 Mac 터미널에서 `hermes gateway restart`를 실행하거나 앱을 다시 켭니다. 재시작하지 않으면 예전 코드가 계속 돕니다. Desktop 대화 안에서 gateway를 재시작하면 현재 턴이 끊길 수 있습니다. 태그가 무시되면 `~/.hermes/jev-router/usage.jsonl`에 `"manual"` 줄이 생기지 않습니다.
+플러그인 변경 후에는 그 대화를 처리하는 프로세스를 재시작해야 합니다. 현재 Mac 환경에서는 Desktop 대화와 `hermes chat -q`가 gateway를 거치므로 Mac 터미널에서 `hermes gateway restart`를 실행하거나 앱을 다시 켭니다. 재시작하지 않으면 예전 코드가 계속 돕니다. Desktop 대화 안에서 gateway를 재시작하면 현재 턴이 끊길 수 있습니다. 태그가 무시되면 `~/.hermes/decision-router/usage.jsonl`에 `"manual"` 줄이 생기지 않습니다.
 
 1. 단위 테스트:
    ```
-   cd source/jev-router
+   cd source/decision-router
    python3 -m unittest discover -s tests
    ```
 2. 메인 태그: 새 세션에서 `#gpt-6-sol 한 줄로 답해줘`를 보내고, 응답 머리글에 `수동 #gpt-6-sol`이 있는지 확인합니다.

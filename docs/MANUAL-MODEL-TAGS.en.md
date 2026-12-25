@@ -1,4 +1,4 @@
-# Manual Model Tag Guide (jev-router 0.15.0)
+# Manual Model Tag Guide (decision-router 0.15.0)
 
 > 한국어: [MANUAL-MODEL-TAGS.md](MANUAL-MODEL-TAGS.md)
 
@@ -26,7 +26,7 @@ Without a tag, Jev chooses as usual.
 
 - The tag is recognized anywhere in the delegated task's goal or context.
 - The current local tag is `#sub:glimmer` (`local_alias: local-glimmer`). The old `#sub:qwen4`, `#sub:flash`, and `#sub:glm53` tags do not match the current local alias. For ordinary local-first delegation, see [local model delegation](../README.en.md#local-model-delegation-subagents-only) rather than forcing a manual tag.
-- Sub tags work only when `delegation.backend: jev`. With `default`, Jev never sees delegations, including tagged ones. To enable it: `/jev setup`, or on the Mac `hermes config set delegation.backend jev` (current Hermes has no `/delegation` command).
+- Sub tags work only when `delegation.backend: decision`. With `default`, Jev never sees delegations, including tagged ones. To enable it: `/router setup`, or on the Mac `hermes config set delegation.backend decision` (current Hermes has no `/delegation` command).
 
 ## 2. Name rules
 
@@ -43,7 +43,7 @@ Without a tag, Jev chooses as usual.
 | Case | Result | Label |
 |---|---|---|
 | Main `#gpt-6-sol` | This turn runs on GPT-6 Sol; Jev is not called | `⚙️ gpt-6-sol · … · 수동 #gpt-6-sol` |
-| Sub `#sub:claude-haiku-5-5` | Delegated to that cloud model; Jev is not called | `jev: 수동 선택 #sub:claude-haiku-5-5` |
+| Sub `#sub:claude-haiku-5-5` | Delegated to that cloud model; Jev is not called | `router: 수동 선택 #sub:claude-haiku-5-5` |
 | Sub `#sub:glimmer`, local server idle and within the input budget | Delegated to Glimmer; Jev is not called | `로컬(수동 #sub:glimmer)` |
 
 ## 4. Refusals
@@ -70,11 +70,11 @@ A refused delegation does not start, and the parent agent receives the reason. T
 
 ## 6. Checks
 
-After changing the plugin, restart the process serving that conversation. On the current Mac setup, Desktop conversations and `hermes chat -q` go through the gateway, so run `hermes gateway restart` in a Mac terminal or reopen the app. Without a restart, the old code keeps running. Restarting the gateway from inside a Desktop conversation can cut off the current turn. If a tag is ignored, no `"manual"` line appears in `~/.hermes/jev-router/usage.jsonl`.
+After changing the plugin, restart the process serving that conversation. On the current Mac setup, Desktop conversations and `hermes chat -q` go through the gateway, so run `hermes gateway restart` in a Mac terminal or reopen the app. Without a restart, the old code keeps running. Restarting the gateway from inside a Desktop conversation can cut off the current turn. If a tag is ignored, no `"manual"` line appears in `~/.hermes/decision-router/usage.jsonl`.
 
 1. Unit tests:
    ```
-   cd source/jev-router
+   cd source/decision-router
    python3 -m unittest discover -s tests
    ```
 2. Main tag: in a new session, send `#gpt-6-sol 한 줄로 답해줘` and check that the reply header contains `수동 #gpt-6-sol`.

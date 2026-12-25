@@ -2,7 +2,7 @@
 
 ## okjpg/jev-hermes-router
 
-Source: https://github.com/okjpg/jev-hermes-router (version 0.3.1). Adapted in `source/jev-router/jev.py`, `policy.py`, `report.py` and `__init__.py` (`_apply_anthropic_effort`).
+Source: https://github.com/okjpg/jev-hermes-router (version 0.3.1). Adapted in `source/decision-router/decision.py`, `policy.py`, `report.py` and `__init__.py` (`_apply_anthropic_effort`).
 
 ```
 MIT License

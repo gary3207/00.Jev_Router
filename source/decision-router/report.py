@@ -1,4 +1,4 @@
-"""jev-router usage report. Pure: reads usage.jsonl only (no network, no LLM, no Hermes imports).
+"""decision-router usage report. Pure: reads usage.jsonl only (no network, no LLM, no Hermes imports).
 
     python3 report.py                     # last 24h of this Hermes home
     python3 report.py --window 7d         # 24h | 7d | 30d | all
@@ -7,7 +7,7 @@
 Accounting adapted from okjpg/jev-hermes-router report.py (MIT, Copyright (c) 2026 Bruno Okamoto).
 Subscriptions bill in quota, not tokens, and there is no public quota API, so API list price (from Artificial
 Analysis, written into each row at log time) is the proxy. Per call:
-  actual   = tokens that ran, priced at the model jev-router applied (cache read 0.1x, cache write 1.25x)
+  actual   = tokens that ran, priced at the model decision-router applied (cache read 0.1x, cache write 1.25x)
   baseline = the same tokens on the session model, assuming its cache would always be warm
 so switching models pays for the cache it loses: the number is conservative. The first call after a switch also
 reports the cache it lost (actual minus the same call on the new model with a warm cache); it is already in actual.
@@ -204,7 +204,7 @@ def report(root: Path, window: str = "24h", all_profiles: bool = False, now=None
     since = None if secs is None else (now or time.time()) - secs
     found = []
     for name, home in homes(root, all_profiles):
-        rows = load(home / "jev-router" / "usage.jsonl", since)
+        rows = load(home / "decision-router" / "usage.jsonl", since)
         if rows or not all_profiles:
             found.append((name, summarize(rows)))
     if not found:
@@ -215,7 +215,7 @@ def report(root: Path, window: str = "24h", all_profiles: bool = False, now=None
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="jev-router usage report")
+    ap = argparse.ArgumentParser(description="decision-router usage report")
     ap.add_argument("--window", default="24h", choices=sorted(WINDOWS))
     ap.add_argument("--home", default=os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes"))
     ap.add_argument("--all-profiles", action="store_true")

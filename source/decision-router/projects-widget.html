@@ -7,7 +7,7 @@
   .jr button { margin-top: 8px; padding: 6px 14px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent); color: var(--card); cursor: pointer; }
 </style>
 <div class="jr">
-  <h3>Jev 라우팅 제외 프로젝트</h3>
+  <h3>라우팅 제외 프로젝트</h3>
   <p>제외할 프로젝트를 선택하세요. 메인 대화와 하위 에이전트에 Jev를 사용하지 않습니다. 모델이 고정된 프로젝트를 여기서 체크하면 고정이 풀립니다.</p>
   <div id="list"></div>
   <button id="save">저장</button>
@@ -27,7 +27,7 @@
     const b = e.target, show = (t, busy) => { b.textContent = t; b.disabled = busy; };
     if (!window.hermes) { show("채팅 안 위젯에서만 저장됩니다", false); return; }  // side preview pane has no hermes.send
     show("저장 요청 중…", true);
-    window.hermes.send("jev-router projects save " + JSON.stringify([...chosen])).then(a => a && a.ok ? show("저장 요청 전송됨 ✓", true) : show("전송 실패(" + (a && a.error) + ") · 다시 저장", false));
+    window.hermes.send("decision-router projects save " + JSON.stringify([...chosen])).then(a => a && a.ok ? show("저장 요청 전송됨 ✓", true) : show("전송 실패(" + (a && a.error) + ") · 다시 저장", false));
   });
 })();
 </script>

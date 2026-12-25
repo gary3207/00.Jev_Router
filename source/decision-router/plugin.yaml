@@ -1,11 +1,11 @@
-name: jev-router
-version: 0.20.2
+name: decision-router
+version: 0.21.0
 description: Jev picks the model and effort for every main-session turn (any allowed provider) and every subagent task (any allowed provider) from user-allowed models, using Artificial Analysis benchmarks and live subscription quota. Fails open.
 author: gary3207
 license: MIT
 kind: standalone
 provides_tools:
-  - jev_router_models
+  - decision_router_models
 provides_hooks:
   - pre_llm_call
   - post_api_request
@@ -22,7 +22,7 @@ config_schema:
   enabled:
     type: bool
     default: false
-    description: "Main-turn routing (turned on by /jev setup)"
+    description: "Main-turn routing (turned on by /router setup)"
   route:
     type: str
     default: typesafe
@@ -57,4 +57,4 @@ config_schema:
     type: str
     default: ""
     description: "File that exists while a GPU media job runs; the local model is not used then"
-tags: [jev, typesafe, routing, model, delegation]
+tags: [decision-router, jev, typesafe, routing, model, delegation]

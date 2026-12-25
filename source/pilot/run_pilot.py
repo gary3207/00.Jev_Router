@@ -1,4 +1,4 @@
-"""Stage-2 pilot runner: frontier designs (task cards + tests), Jev delegates jev_tier L to the local model,
+"""Stage-2 pilot runner: frontier designs (task cards + tests), Jev delegates decision_tier L to the local model,
 then this script verifies like the parent should (tests, hidden tests, scope), retries once locally, then uses A. This historical benchmark is not the production retry policy.
 
 Usage (Mac): python3 run_pilot.py T01 [T02 ...] | all. Logs and workspaces default to ~/.hermes/cache/scratch/.
@@ -70,7 +70,7 @@ def relay(t, ws, tier, retry_file=None):
               f"with one task whose fields are copied verbatim from the JSON below, then reply with three lines "
               f"'ROUTE: <the task route label>', 'MODEL: <model it ran on>', 'STATUS: <status>' followed by the "
               f"child's final answer verbatim.\n"
-              + json.dumps({"goal": goal, "context": context(t, ws, retry_file), "jev_tier": tier},
+              + json.dumps({"goal": goal, "context": context(t, ws, retry_file), "decision_tier": tier},
                            ensure_ascii=False, indent=1))
     qf = WORK / f"{t['id']}.{tier}.{int(time.time())}.prompt.txt"
     qf.write_text(prompt, encoding="utf-8")

@@ -1,4 +1,4 @@
-"""jev-router core (stdlib only): candidates, AA benchmark matching, quota text, Jev option lines, model order."""
+"""decision-router core (stdlib only): candidates, AA benchmark matching, quota text, Jev option lines, model order."""
 import json
 import re
 from pathlib import Path
