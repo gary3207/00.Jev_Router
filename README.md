@@ -15,6 +15,7 @@
 - **위험한 작업은 강한 모델로**: 전송·삭제·배포·결제·계약처럼 틀리면 피해가 큰 일은 쉬워 보여도 통과선을 높입니다.
 - **fail-open**: 키가 없거나, Jev가 시간 초과(1.5초) 또는 오류를 내거나, 플러그인 오류가 나면 요청을 바꾸지 않고 응답 위에 `⚠️ 라우팅 안 됨 · <사유>` 한 줄을 붙입니다.
 - **표시줄**: 응답 위에 `⚙️ gpt-6.1-terra · effort medium · 코딩 · 난이도 2 · 중요도 보통 · 이어감 · 190ms` 형식의 한 줄을 붙입니다. `/router quiet`로 숨길 수 있습니다.
+- **작업 중 표시(Desktop, 선택 설치)**: 답변을 기다리는 동안 입력창 위에 `⚙️ 선택된 모델: …`을 보여 줍니다. 시작할 때 고른 모델이며, 실제로 쓴 모델은 응답 위 표시줄에서 확인합니다. [설치](#6-작업-중-모델-표시-desktop-선택)
 - **기록·리포트**: 실제로 쓴 모델·토큰·cache를 `$HERMES_HOME/decision-router/usage.jsonl`에 기록합니다. `/router report [24h|7d|30d|all]`로 세션 모델 대비 비용 절감을 추정합니다. 비용은 AA 정가 기준입니다.
 - **하위 에이전트**: Hermes 기본 `delegate_task`의 병렬 실행, `output_schema`, 진행 표시를 유지합니다. 사용자가 모델을 지정하면 `decision_model`(허용 목록만 가능)과 `decision_effort`를 씁니다. Jev 호출이 실패하면 난이도 5 작업으로 보고 고르므로, 약한 모델로 떨어지지 않습니다.
 
@@ -26,7 +27,7 @@
 | `/router model` | 허용 모델·로컬 모델을 처음 설정할 때처럼 다시 고름(프로바이더 선택 → 모델을 고르면 허용/해제 → 저장). 에이전트 턴 없이 동작하며, 선택 창을 쓸 수 없는 화면에서는 아무것도 바꾸지 않음 |
 | `/router doctor` | 키(값은 표시하지 않음)·Jev 응답·허용 모델·AA·backend 점검 |
 | `/router on` / `/router off` | 메인 턴 라우팅 켜기/끄기 |
-| `/router quiet` | 표시줄 숨기기/보이기 |
+| `/router quiet` | 표시줄과 작업 중 표시 숨기기/보이기 |
 | `/router context on\|off` | 직전 사용자 메시지 2개를 Jev에 보낼지 여부 |
 | `/router report [기간]` | 사용 리포트 |
 
@@ -236,6 +237,7 @@ source/decision-router/
   widget.html                허용 모델 체크 화면 템플릿
   projects-widget.html       라우팅 제외 프로젝트 선택 화면
   pins-widget.html           프로젝트별 모델 고정 화면
+  desktop/plugin.js          Desktop 화면용 플러그인(작업 중 모델 표시)
   skills/decision-model-router/   번들 Skill
   tests/                     단위 테스트 (provider 전환 포함)
 source/pilot/                           로컬 위임 시범 운영(작업 카드·숨은 테스트·검증 실행기·결과)
@@ -297,6 +299,20 @@ hermes cron create "0 21 * * *" --name router-report --no-agent --script router_
 ```
 리포트는 라우팅 기록이 없는 날에도 출력되므로, 출력이 없으면 cron이 멈춘 것으로 볼 수 있습니다.
 
+### 6. 작업 중 모델 표시 (Desktop, 선택)
+Desktop 앱을 쓰는 **컴퓨터**에 화면용 파일 하나를 설치합니다. Hermes가 다른 컴퓨터(예: Mac)에서 실행되고 Desktop은 Windows에서 쓰면 Windows에 설치합니다.
+```text
+# Mac
+curl -fsSL --create-dirs -o ~/.hermes/desktop-plugins/decision-router/plugin.js https://raw.githubusercontent.com/gary3207/00.Decision_Router/main/source/decision-router/desktop/plugin.js
+# Windows (PowerShell)
+$d = "$env:LOCALAPPDATA\hermes\desktop-plugins\decision-router"; mkdir $d -Force; curl.exe -fsSL -o "$d\plugin.js" https://raw.githubusercontent.com/gary3207/00.Decision_Router/main/source/decision-router/desktop/plugin.js
+```
+앱이 몇 초 안에 자동으로 불러옵니다. 보이지 않으면 명령 팔레트(⌘K / Ctrl+K)에서 **Reload desktop plugins**를 실행하세요. 없애려면 `desktop-plugins/decision-router` 폴더를 지웁니다.
+
+- 라우터는 공개 API(`ctx.emit_to_session`)로 해당 대화를 보는 화면에만 한 줄을 보내고, 화면용 플러그인은 `composer.top` 영역에 표시합니다. Hermes 소스는 수정하지 않습니다.
+- 화면용 파일이 없거나 전송에 실패해도 모델 선택과 답변은 그대로 동작합니다.
+- 라우터 0.24.0 이상이 필요합니다. 라우터를 바꾼 뒤에는 Gateway를 재시작하세요.
+
 ## Jev에게 보내는 정보
 - **메인 턴**: 사용자 메시지(최대 2000자)와 직전 사용자 메시지 2개를 보냅니다(`/router context off`로 끌 수 있음). 어시스턴트 응답, 도구 결과, 파일 내용, 모델 점수는 보내지 않습니다. 질문은 카테고리(choice), 난이도·중요도(score), 이어가는 말인지·빠른 처리인지(noul)이고, 모델 이름이나 effort가 있으면 지정 여부(choice)를 더 묻습니다.
 - **하위 작업**: `goal`(최대 2000자)과 `context`(최대 1000자, context off이면 보내지 않음)를 보냅니다. 질문은 카테고리, 난이도, 중요도 세 가지입니다. 모델 목록과 점수는 보내지 않습니다.
@@ -313,6 +329,7 @@ hermes cron create "0 21 * * *" --name router-report --no-agent --script router_
 ## 테스트
 ```text
 python3 -m unittest discover -s source/decision-router/tests -v
+node --test source/decision-router/tests/desktop.test.mjs
 hermes plugins validate source/decision-router
 HERMES_HOME=$(mktemp -d) <hermes python> -I -c "import sys,runpy; sys.path.insert(0,'<hermes-agent>'); import hermes_bootstrap; runpy.run_path('source/decision-router-live-check.py')"
 ```
@@ -339,6 +356,7 @@ provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만�
 ## 변경 이력
 | 버전 | 내용 |
 |---|---|
+| 0.24.0 | 작업 중 모델 표시 추가: 턴을 시작할 때 고른 모델을 Desktop 입력창 위에 보여 줌(화면용 플러그인 `desktop/plugin.js` 별도 설치). 모델 선택 방식은 변화 없음 |
 | 0.23.0 | 위임도 메인 대화와 같은 규칙으로 선택: Jev는 카테고리·난이도·중요도만 판단하고 코드가 모델을 고름. 로컬 모델은 비용 0인 후보. 부모가 정하던 `decision_tier` 삭제. 빠른 처리 요청과 구독 균형을 위임에도 적용, Jev 실패 시 난이도 5로 보고 선택. 모든 자동 위임에 `Route-ID`를 붙여 실패한 클라우드 모델도 재시도에서 제외. 지표를 `L` 비율에서 로컬 비율로 변경 Hermes Core 함수의 런타임 교체를 제거하고 이미지 문맥이 있는 턴은 현재 모델을 유지 |
 | 0.22.0 | 메인 대화의 모델 선택을 새로 만듦: Jev는 카테고리·난이도·중요도만 판단하고 코드가 A/B 시험 → AA 지수 → 최저가 순으로 선택. 빠른 처리 요청, 문장으로 모델·effort 지정(메인·위임), `#태그@effort`, `decision_effort`, 구독 균형, 프로젝트 고정의 effort, 메인 대화 로컬 지정 추가. A/B 문서의 새 구조(문항별 결과)를 읽음. Jev 버전을 1.16으로 고정하고 API 교체 설정 추가. 위임의 자동 선택 방식은 그대로 |
 | 0.21.0 | 이름을 Jev Router에서 Decision Router로 변경(동작 변화 없음): 저장소 `00.Decision_Router`, 플러그인·데이터 폴더 `decision-router`, 위임 backend `decision`, 명령 `/router`(`/jev`도 계속 동작), 도구 `decision_router_models`, 위임 항목 `decision_model`·`decision_tier`·`decision_retry_of`, `Route-ID`. 외부 API 이름인 Jev와 사용 기록의 필드 이름은 그대로 |

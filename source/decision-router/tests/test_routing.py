@@ -424,6 +424,34 @@ sys.modules["hermes_cli.model_switch"] = types.SimpleNamespace(switch_model=_swi
 
 
 class CrossProviderTest(Base):
+    def test_pick_is_sent_to_the_chat_window_when_the_turn_starts(self):
+        self.save(HAIKU, SOL, OPUS)
+        sent = []
+        plugin._ctx.emit_to_session = lambda *a: sent.append(a)
+        agent = FakeAgent("anthropic", "claude-opus-5-5")
+        self.say(agent, "t1", judged(1))
+        self.assertEqual([s[:2] for s in sent], [("s1", "model")])
+        self.assertTrue(sent[0][2]["text"].startswith("⚙️ 선택된 모델: claude-haiku-5-5 · effort "), sent[0][2])
+        plugin.on_llm_request(turn_id="t1", session_id="s1", provider=agent.provider, request={"model": agent.model})
+        self.assertEqual(len(sent), 1)  # once per turn, not per model call
+        self.reply = api.DecisionError("missing_key")
+        self.say(agent, "t2", self.reply)
+        self.assertEqual(sent[-1][2]["text"], "⚠️ 라우팅 안 됨 · missing_key")
+        plugin._ctx.settings["quiet"] = True
+        self.say(agent, "t3", judged(1))
+        self.assertEqual(len(sent), 2)
+
+    def test_failed_display_event_does_not_touch_the_turn(self):
+        self.save(HAIKU, SOL, OPUS)
+
+        def broken(*a):
+            raise RuntimeError("no viewer")
+        plugin._ctx.emit_to_session = broken
+        agent = FakeAgent("anthropic", "claude-opus-5-5")
+        self.say(agent, "t1", judged(1))
+        self.assertIn("claude-haiku-5-5", plugin._turn["t1"]["decision"].key)
+        self.assertNotIn("error", plugin._turn["t1"])
+
     def test_image_context_keeps_live_model_without_a_router_request(self):
         self.save(HAIKU, SOL, OPUS)
         agent = FakeAgent("anthropic", "claude-opus-5-5")

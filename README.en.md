@@ -15,6 +15,7 @@ Scores come from the author's own [A/B test](https://github.com/gary3207/00.Mode
 - **Stronger models for risky work**: Sending, deletion, deployment, payment, contracts and other work that does harm when wrong gets a higher pass line, even if it looks easy.
 - **fail-open**: If the key is missing, Jev times out (1.5 seconds) or returns an error, or the plugin fails, the request is left unchanged and a `⚠️ 라우팅 안 됨 · <사유>` line appears above the response.
 - **Status line**: A line such as `⚙️ gpt-6.1-terra · effort medium · 코딩 · 난이도 2 · 중요도 보통 · 이어감 · 190ms` (category, difficulty, importance, continuation) appears above the response. Hide it with `/router quiet`.
+- **While a turn runs (Desktop, optional)**: `⚙️ 선택된 모델: …` (selected model) is shown above the input until the reply is done. It is the model picked at the start; the status line above the reply shows what was actually used. [Install](#6-show-the-model-while-a-turn-runs-desktop-optional)
 - **Logging and reports**: The model actually used, tokens, and cache are recorded in `$HERMES_HOME/decision-router/usage.jsonl`. `/router report [24h|7d|30d|all]` estimates cost savings against the session model. Costs use AA list prices.
 - **Subagents**: The standard Hermes `delegate_task` preserves parallel execution, `output_schema`, and progress indicators. If the user specifies a model, use `decision_model` (allowed models only) and `decision_effort`. If the Jev call fails, the task is treated as difficulty 5, so it never drops to a weak model.
 
@@ -26,7 +27,7 @@ Scores come from the author's own [A/B test](https://github.com/gary3207/00.Mode
 | `/router model` | Re-select allowed and local models as in initial setup (choose a provider → select models to allow/disallow → save). Runs without an agent turn; changes nothing on screens where the selection dialog is unavailable |
 | `/router doctor` | Check the key (without displaying its value), Jev response, allowed models, AA, and backend |
 | `/router on` / `/router off` | Enable/disable main-turn routing |
-| `/router quiet` | Hide/show the status line |
+| `/router quiet` | Hide/show the status line and the line shown while a turn runs |
 | `/router context on\|off` | Whether to send the two preceding user messages to Jev |
 | `/router report [기간]` | Usage report |
 
@@ -237,6 +238,7 @@ source/decision-router/
   widget.html               Allowed-model picker
   projects-widget.html      Project exclusion picker
   pins-widget.html          Project model-and-effort picker
+  desktop/plugin.js         Desktop plugin that shows the model while a turn runs
   skills/decision-model-router/   Bundled skill
   tests/                    Unit tests, including cross-provider switching
 source/pilot/                        Local delegation pilot cards, hidden tests and runners
@@ -298,6 +300,20 @@ hermes cron create "0 21 * * *" --name router-report --no-agent --script router_
 ```
 The report is output even on days without routing records, so no output may indicate that cron has stopped.
 
+### 6. Show the model while a turn runs (Desktop, optional)
+Install one file on the **computer that runs the Desktop app**. If Hermes runs on another computer (such as a Mac) and you use Desktop on Windows, install it on Windows.
+```text
+# Mac
+curl -fsSL --create-dirs -o ~/.hermes/desktop-plugins/decision-router/plugin.js https://raw.githubusercontent.com/gary3207/00.Decision_Router/main/source/decision-router/desktop/plugin.js
+# Windows (PowerShell)
+$d = "$env:LOCALAPPDATA\hermes\desktop-plugins\decision-router"; mkdir $d -Force; curl.exe -fsSL -o "$d\plugin.js" https://raw.githubusercontent.com/gary3207/00.Decision_Router/main/source/decision-router/desktop/plugin.js
+```
+The app loads it within a few seconds. If nothing appears, run **Reload desktop plugins** from the command palette (⌘K / Ctrl+K). To remove it, delete the `desktop-plugins/decision-router` folder.
+
+- The router sends one line through a public API (`ctx.emit_to_session`), only to windows viewing that conversation, and the Desktop plugin draws it in the `composer.top` area. Hermes source is not modified.
+- If the file is missing or sending fails, model selection and replies work as before.
+- It needs router 0.24.0 or later. Restart the Gateway after updating the router.
+
 ## Information sent to Jev
 - **Main turn**: Sends the user message (up to 2000 characters) and the two preceding user messages (can be disabled with `/router context off`). Assistant responses, tool results, file contents and model scores are not sent. The questions are category (choice), difficulty and importance (score), continuation and urgency (noul), plus whether a model is being requested (choice) when the message contains a model name or effort.
 - **Subtasks**: Sends `goal` (up to 2000 characters) and `context` (up to 1000 characters, not sent when context is off). The three questions are category, difficulty and importance. The model list and scores are not sent.
@@ -314,6 +330,7 @@ The report is output even on days without routing records, so no output may indi
 ## Tests
 ```text
 python3 -m unittest discover -s source/decision-router/tests -v
+node --test source/decision-router/tests/desktop.test.mjs
 hermes plugins validate source/decision-router
 HERMES_HOME=$(mktemp -d) <hermes python> -I -c "import sys,runpy; sys.path.insert(0,'<hermes-agent>'); import hermes_bootstrap; runpy.run_path('source/decision-router-live-check.py')"
 ```
@@ -340,6 +357,7 @@ If `provider`, `model`, and `api_mode` in the output differ from their initial v
 ## Changelog
 | Version | Changes |
 |---|---|
+| 0.24.0 | Shows the picked model above the Desktop input while a turn runs (install the Desktop plugin `desktop/plugin.js` separately). Model selection is unchanged |
 | 0.23.0 | Delegation uses the same rules as main turns: Jev only judges category, difficulty and importance, and code picks the model. The local model is a free candidate. The parent-chosen `decision_tier` is removed. Requests for speed and subscription balancing also apply to delegation, and a failed Jev call counts as difficulty 5. Every automatic route has a `Route-ID`, so a failed cloud model is left out of the retry too. Metrics show the local share instead of the `L` share Removed the runtime override of Hermes Core; image-context turns now keep the live model. |
 | 0.22.0 | New main-conversation selection: Jev only judges category, difficulty and importance; code then applies the A/B test, the AA index and the lowest cost. Adds requests for speed, naming a model and effort in a sentence (main and delegation), `#tag@effort`, `decision_effort`, subscription balancing, effort in project pins and naming the local model on main turns. Reads the A/B repository's new per-question pages. Pins Jev to 1.16 and adds settings for another API. Automatic choice for delegation is unchanged |
 | 0.21.0 | Renamed from Jev Router to Decision Router (no behaviour change): repository `00.Decision_Router`, plugin and data directory `decision-router`, delegation backend `decision`, command `/router` (`/jev` still works), tool `decision_router_models`, task parameters `decision_model`, `decision_tier`, `decision_retry_of`, and `Route-ID`. The external API keeps its name, Jev, and usage-log field names are unchanged |

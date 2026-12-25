@@ -1,7 +1,7 @@
 ---
 name: decision-model-router
 description: "Use when setting up model routing or delegating subagents."
-version: 0.23.0
+version: 0.24.0
 author: gary3207
 license: MIT
 ---
@@ -15,6 +15,8 @@ work; scores come from the user's A/B test and Artificial Analysis (AA). It work
   picks the model and effort: A/B gate, AA gate, then the cheapest (the fastest if the user asks for speed), sparing the
   subscription whose weekly quota is 20 points or more behind. The live agent is switched like `/model` (header line
   `⚙️ <model> · effort <e> · <category> · 난이도 N · 중요도 …` above the reply). Follow-ups keep the model and effort.
+  With `desktop/plugin.js` installed on the Desktop computer (README, step 6), the pick also shows above the input while
+  the turn runs.
 - **Subagents**: with `delegation.backend: decision`, every `delegate_task` task is judged and picked the same way, with
   the local model as a free candidate, unless the user named a model.
   Just call `delegate_task` normally (parallel `tasks`, `output_schema` all work).

@@ -367,6 +367,7 @@ def on_pre_llm_call(**kw):
         for k in list(_turn)[: max(0, len(_turn) - _MAX_TURNS)]:
             _turn.pop(k, None)
     if has_images:
+        _announce(session_id, _turn[turn_id])
         return None
     # The provider can only change before the request is built, so with a live agent decide (and switch) now.
     agent = _find_agent(session_id)
@@ -449,6 +450,32 @@ def _guarded_decide(data: dict, session_id: str, agent=None, provider: str = "",
         data.pop("decision", None)
         data["error"] = f"plugin: {type(exc).__name__}"
         logger.warning("decision-router turn routing failed: %s", exc, exc_info=True)
+    _announce(session_id, data)
+
+
+def _headline(data: dict, effort) -> str:
+    """The turn's one-line summary, "" when there is nothing to say."""
+    if "decision" in data:
+        return data["decision"].line(effort=effort)
+    if data.get("error"):
+        return f"⚠️ 라우팅 안 됨 · {data['error']}"
+    return f"⚙️ 라우팅 안 됨 · {data['skip']}" if data.get("skip") else ""
+
+
+def _announce(session_id: str, data: dict) -> None:
+    """Show the pick above the Desktop input while the turn runs (desktop/plugin.js). Display only: never fails the turn."""
+    emit = getattr(_ctx, "emit_to_session", None)  # absent in older Hermes
+    if emit is None or _cfg("quiet", False):
+        return
+    d = data.get("decision")
+    text = _headline(data, d.effort if d else None)
+    if d:  # what ran is only known at the end, in the reply header
+        text = text.replace("⚙️ ", "⚙️ 선택된 모델: ", 1)
+    if text:
+        try:
+            emit(session_id, "model", {"text": text})
+        except Exception as exc:
+            logger.debug("decision-router: model event not sent: %s", exc)
 
 
 def _judged(j, answers: dict) -> dict:
@@ -684,17 +711,13 @@ def on_transform_llm_output(**kw):
     if not data or data.get("lined"):
         return None
     text = kw.get("response_text") or ""
+    prefix = _headline(data, data.get("applied_effort"))
+    if not prefix:
+        return None
     if "decision" in data:
-        prefix = data["decision"].line(effort=data.get("applied_effort"))
         ran, applied = str(data.get("ran") or ""), str(data.get("applied") or "")
         if ran and applied and not ran.startswith(applied):
             prefix += f" · 실제 {ran}"
-    elif data.get("error"):
-        prefix = f"⚠️ 라우팅 안 됨 · {data['error']}"
-    elif data.get("skip"):
-        prefix = f"⚙️ 라우팅 안 됨 · {data['skip']}"
-    else:
-        return None
     data["lined"] = True
     # Fenced: shown on screen, but Desktop read-aloud skips code blocks, so the header is never spoken.
     return f"```\n{prefix}\n```\n\n{text}"

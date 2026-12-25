@@ -1,5 +1,5 @@
 name: decision-router
-version: 0.23.0
+version: 0.24.0
 description: Picks the model and effort for every main-session turn and subagent task from user-allowed models. A Decision API (Jev) judges the work; A/B results, Artificial Analysis scores, cost and live subscription quota decide. Fails open.
 author: gary3207
 license: MIT
@@ -46,7 +46,7 @@ config_schema:
   quiet:
     type: bool
     default: false
-    description: "Hide the header line above replies"
+    description: "Hide the header line above replies and the Desktop line shown while a turn runs"
   timeout_s:
     type: float
     default: 1.5
