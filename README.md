@@ -234,7 +234,7 @@ source/decision-router/
   tests/                     단위 테스트 (provider 전환 포함)
 source/pilot/                           로컬 위임 시범 운영(작업 카드·숨은 테스트·검증 실행기·결과)
 source/decision-router-live-check.py          실제 Hermes 런타임 점검 스크립트
-source/decision-router-cross-provider-check.py  provider 전환 실사용 점검(진짜 계정·Jev 키로 턴 2회 실행)
+source/decision-router-cross-provider-check.py  provider 전환 실사용 점검(진짜 계정·Jev 키로 턴 3회 실행)
 ```
 
 API 키, Hermes 설정, 대화 DB, 허용 목록(`candidates.json`), 사용 기록은 저장소에 포함하지 않습니다.
@@ -319,7 +319,7 @@ HERMES_HOME=$(mktemp -d) <hermes python> -I -c "import sys,runpy; sys.path.inser
 
 provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만들어 턴을 실행하므로 소량의 토큰을 씁니다.
 ```text
-<hermes python> -I source/decision-router-cross-provider-check.py [provider/모델]   # 기본: anthropic/claude-opus-5-5
+<hermes python> -I source/decision-router-cross-provider-check.py [provider/모델]   # 기본: anthropic/claude-opus-5-6
 ```
 출력의 `provider`·`model`·`api_mode`가 시작 값과 달라지면 전환된 것입니다. 데스크톱·CLI의 채팅은 이미 떠 있는 Hermes 프로세스에서 돌기 때문에, 이 방식은 플러그인을 고친 뒤 재시작 없이 확인할 수 있습니다.
 

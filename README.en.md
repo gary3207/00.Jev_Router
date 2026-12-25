@@ -235,7 +235,7 @@ source/decision-router/
   tests/                     단위 테스트 (provider 전환 포함)
 source/pilot/                           로컬 위임 시범 운영(작업 카드·숨은 테스트·검증 실행기·결과)
 source/decision-router-live-check.py          실제 Hermes 런타임 점검 스크립트
-source/decision-router-cross-provider-check.py  provider 전환 실사용 점검(진짜 계정·Jev 키로 턴 2회 실행)
+source/decision-router-cross-provider-check.py  provider 전환 실사용 점검(진짜 계정·Jev 키로 턴 3회 실행)
 ```
 
 API keys, Hermes configuration, conversation databases, the allowlist (`candidates.json`), and usage logs are not included in the repository.
@@ -320,7 +320,7 @@ HERMES_HOME=$(mktemp -d) <hermes python> -I -c "import sys,runpy; sys.path.inser
 
 Provider switching is checked with a real account. It creates an independent `AIAgent` and runs turns, consuming a small number of tokens.
 ```text
-<hermes python> -I source/decision-router-cross-provider-check.py [provider/모델]   # 기본: anthropic/claude-opus-5-5
+<hermes python> -I source/decision-router-cross-provider-check.py [provider/모델]   # 기본: anthropic/claude-opus-5-6
 ```
 If `provider`, `model`, and `api_mode` in the output differ from their initial values, the switch occurred. Desktop and CLI chats run in an already-running Hermes process, so this method allows checking plugin changes without restarting.
 

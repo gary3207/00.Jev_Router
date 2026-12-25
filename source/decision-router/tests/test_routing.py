@@ -522,6 +522,18 @@ class CrossProviderTest(Base):
         d = self.say(agent, "t5", judged(1, named="run", which="sol"), "Opus 말고 Sol로 해줘")["decision"]
         self.assertEqual(d.key, SOL)
 
+    def test_model_is_told_when_the_named_choice_is_applied(self):
+        self.save(HAIKU, OPUS)
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        with patch.object(plugin, "_find_agent", return_value=agent):
+            for i, (named, text, told) in enumerate((("run", "Opus 5.5 high로 해줘", True), ("mention", "Opus가 뭐야?", False),
+                                                     ("run", "소넷으로 해줘", False))):
+                self.reply = judged(1, named=named)
+                out = plugin.on_pre_llm_call(session_id="n1", turn_id=f"n{i}", user_message=text, platform="cli")
+                self.assertEqual(bool(out), told, text)
+                if told:
+                    self.assertIn("claude-opus-5-5 at effort high", out["context"])
+
     def test_named_model_that_is_not_allowed_is_not_replaced_silently(self):
         self.save(HAIKU, OPUS)
         agent = FakeAgent("anthropic", "claude-haiku-5-5")

@@ -352,7 +352,19 @@ def on_pre_llm_call(**kw):
     agent = _find_agent(session_id)
     if agent is not None:
         _guarded_decide(_turn[turn_id], session_id, agent=agent)
+        return _named_note(_turn[turn_id])
     return None
+
+
+def _named_note(data: dict):
+    """Tell the model that the user's choice is already in effect: its system prompt still names the session's model, so
+    it would deny the switch or delegate the request to "reach" the named model."""
+    d = data.get("decision")
+    if not d or not any(t in ("직접 지정", "effort 지정") or t.startswith("수동 #") for t in d.tags):
+        return None
+    return {"context": f"[decision-router] The user's model choice is already applied: you are {d.key.split('/', 1)[-1]} at "
+                       f"effort {d.effort} for this turn, whatever the system prompt says. Do the work yourself instead of "
+                       "delegating it to reach that model, and do not comment on the switch."}
 
 
 def _manual_main(text: str):
