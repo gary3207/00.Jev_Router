@@ -52,9 +52,9 @@ class RouterTest(unittest.TestCase):
         def u(*used):
             return {"windows": [{"label": "w", "used_percent": x} for x in used]}
         c = {"a/x": {"provider": "a", "model": "x"}, "b/y": {"provider": "b", "model": "y"}}
-        self.assertEqual(list(router.drop_low_quota(c, {"a": u(91, 10), "b": u(50)})), ["b/y"])  # 9% left -> low
-        self.assertEqual(list(router.drop_low_quota(c, {"a": u(90), "b": u(50)})), ["a/x", "b/y"])  # 10% is not low
-        self.assertEqual(list(router.drop_low_quota(c, {"a": u(92), "b": u(95)})), ["a/x", "b/y"])  # both low: Jev decides
+        self.assertEqual(list(router.drop_low_quota(c, {"a": u(96, 10), "b": u(50)})), ["b/y"])  # 4% left -> low
+        self.assertEqual(list(router.drop_low_quota(c, {"a": u(95), "b": u(50)})), ["a/x", "b/y"])  # 5% is not low
+        self.assertEqual(list(router.drop_low_quota(c, {"a": u(96), "b": u(97)})), ["a/x", "b/y"])  # both low: Jev decides
         self.assertEqual(list(router.drop_low_quota(c, {"a": u(99), "b": None})), ["b/y"])  # unknown is not low
         self.assertEqual(list(router.drop_low_quota(c, {})), ["a/x", "b/y"])
 
@@ -157,10 +157,11 @@ class RouterTest(unittest.TestCase):
     def test_all_low(self):
         def u(*used):
             return {"windows": [{"label": "w", "used_percent": x} for x in used]}
-        self.assertTrue(router.all_low(["a", "b"], {"a": u(92), "b": u(95)}))
-        self.assertFalse(router.all_low(["a", "b"], {"a": u(92), "b": u(50)}))
-        self.assertFalse(router.all_low(["a", "b"], {"a": u(92), "b": None}))
-        self.assertFalse(router.all_low([], {"a": u(92)}))
+        self.assertTrue(router.all_low(["a", "b"], {"a": u(96), "b": u(97)}))
+        self.assertFalse(router.all_low(["a", "b"], {"a": u(96), "b": u(50)}))
+        self.assertFalse(router.all_low(["a", "b"], {"a": u(96), "b": None}))
+        self.assertFalse(router.all_low(["a", "b"], {"a": u(95), "b": u(97)}))  # 5% is not low
+        self.assertFalse(router.all_low([], {"a": u(96)}))
 
 
 if __name__ == "__main__":

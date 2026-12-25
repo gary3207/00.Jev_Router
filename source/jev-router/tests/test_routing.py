@@ -462,7 +462,7 @@ class BackendTest(Base):
     def test_low_quota_provider_not_offered_to_jev(self):
         self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
         self.reply = answers({"openai-codex/gpt-6-sol": 1.0})
-        self.quota(anthropic=92, openai_codex=3)
+        self.quota(anthropic=96, openai_codex=3)
         route = self.route()
         self.assertEqual(list(self.asked[0][1]["model"]["criteria"]), ["openai-codex/gpt-6-sol"])
         self.assertIn("제외: anthropic", route["label"])
@@ -470,7 +470,7 @@ class BackendTest(Base):
     def test_every_provider_low_leaves_choice_to_jev(self):
         self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
         self.reply = answers({"anthropic/claude-haiku-5-5": 0.9, "openai-codex/gpt-6-sol": 0.1})
-        self.quota(anthropic=92, openai_codex=95)
+        self.quota(anthropic=96, openai_codex=97)
         route = self.route()
         self.assertEqual(len(self.asked[0][1]["model"]["criteria"]), 2)
         self.assertEqual(route["model"], "claude-haiku-5-5")
@@ -711,14 +711,14 @@ class LocalTest(Base):
         self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
 
     def test_both_providers_low_sends_task_to_local_without_jev(self):
-        self.quota(anthropic=92, openai_codex=95)
+        self.quota(anthropic=96, openai_codex=97)
         r = self.route("A")
         self.assertEqual((r["provider"], r["model"]), ("custom", "glm-5.3-flash"))
         self.assertIn("잔량 부족", r["label"])
         self.assertEqual(self.asked, [])
 
     def test_only_one_provider_low_still_asks_jev(self):
-        self.quota(anthropic=92, openai_codex=3)
+        self.quota(anthropic=96, openai_codex=3)
         self.reply = answers({"openai-codex/gpt-6-sol": 0.9, "anthropic/claude-haiku-5-5": 0.1})
         r = self.route("A")
         self.assertEqual(len(self.asked), 1)
@@ -757,12 +757,12 @@ class LocalTest(Base):
                     plugin.on_subagent_start(child_goal=task["goal"], child_session_id=str(i))
                     plugin.on_subagent_stop(child_session_id=str(i))
                 if low:
-                    self.quota(anthropic=92, openai_codex=95)
+                    self.quota(anthropic=96, openai_codex=97)
                 self.assertEqual(backend.route_task(task, {"model": ""})["provider"], "anthropic")
                 self.assertNotIn(self.LOCAL, self.asked[-1][1]["model"]["criteria"])
 
     def test_main_turn_quota_low_switches_to_local_and_back(self):
-        self.quota(anthropic=92, openai_codex=95)
+        self.quota(anthropic=96, openai_codex=97)
         agent = FakeAgent("anthropic", "claude-haiku-5-5")
         calls = []
 
