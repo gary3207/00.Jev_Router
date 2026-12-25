@@ -67,6 +67,8 @@ def _validate_answers(answers: Any, questions: dict) -> None:
             raise DecisionError("answer_invalid")
         if t in {"choice", "score"} and not isinstance(a.get("probabilities"), dict):
             raise DecisionError("answer_invalid")
+        if t == "choice" and not a["probabilities"] or t == "score" and not isinstance(a.get("score"), (int, float)):
+            raise DecisionError("answer_invalid")
 
 
 def ask(state: Any, questions: dict, *, key: str, route: str = "typesafe", timeout: float = 1.5,

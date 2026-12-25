@@ -1,7 +1,7 @@
 """Decision API questions and what is read from the answers. Pure code: no network, no Hermes.
 
-Main turns: the API judges the work (category, difficulty, importance, ...) and selection.py picks the model.
-Subagents still let the API pick from option lines. The continuation question and the switch-cost rule are adapted from
+Main turns and subagents: the API judges the work (category, difficulty, importance, ...) and selection.py picks
+the model. The continuation question and the switch-cost rule are adapted from
 okjpg/jev-hermes-router policy.py (MIT, Copyright (c) 2026 Bruno Okamoto).
 """
 from __future__ import annotations
@@ -18,28 +18,6 @@ SWITCH_HORIZON = 5        # shortcut: turns a new model is expected to stay; a s
                           # within this many turns. Upgrade by measuring switch durations in usage.jsonl
 IMPORTANCE = ("낮음", "보통", "높음")
 
-EFFORT_LEVELS = [
-    "Answer directly; no deliberation needed.",
-    "A little thought; one obvious approach.",
-    "Real thinking; several parts or an approach to choose.",
-    "Deep deliberation; tradeoffs, hidden causes or high cost of error.",
-]
-EFFORT_Q = {"type": "score", "instructions": "How much deliberation does doing this well require?",
-            "criteria": EFFORT_LEVELS}
-# Category-first judging: options list every category at each effort (router.effort_text).
-CATEGORY_GUIDE = (
-    " Each option lists category scores at effort low/medium/high/xhigh. Judge by the category that matches the "
-    "work, not only 종합: code changes, debugging and tests -> FrontierCode(코딩), TB4.1(에이전트코딩) and 엔지니어링; "
-    "multi-step tool use or automation -> 자동화(에이전트) and TB4.1; planning and operations -> 전략; finance -> 금융; "
-    "legal -> 법률; anything else -> 종합. Compare models at the effort the work needs.")
-ACCURACY_FIRST = (" First judge how hard the task is, then choose the cheapest model whose accuracy is enough for it "
-                  "(로컬 is free, then lower $/Mtok). Easy work (typo, lookup, small routine function or edit) does not "
-                  "need the top scorer: a few test items of difference do not matter there. Hard, ambiguous or "
-                  "costly-mistake work: choose the most accurate. '실측 정답률' is the user's own test and outweighs "
-                  "other benchmarks. Speed matters least.")
-TASK_MODEL_INSTR = (
-    "Which model should run `task` as an autonomous subagent? Options carry test results, benchmark scores, price "
-    "and remaining quota. A 로컬 option costs nothing and uses no subscription." + ACCURACY_FIRST + CATEGORY_GUIDE)
 CONTINUATION_Q = {"type": "noul", "instructions": (
     "`prompt` is a follow-up that depends on the previous turn rather than a new task: an approval (\"yes\", "
     "\"go ahead\"), \"continue\", a small tweak to what was just produced, or a reaction to it.")}
@@ -71,10 +49,12 @@ NAMED_Q = {"type": "choice", "instructions": "How does `prompt` use the AI model
                "a past run"}}
 
 
+WORK_Q = {"category": CATEGORY_Q, "difficulty": DIFFICULTY_Q, "importance": IMPORTANCE_Q}
+
+
 def turn_questions(named: dict | None = None) -> dict:
     """``named`` = router.find_named(): the questions about a model are asked only when the prompt contains one."""
-    q = {"category": CATEGORY_Q, "difficulty": DIFFICULTY_Q, "importance": IMPORTANCE_Q,
-         "continuation": CONTINUATION_Q, "fast": FAST_Q}
+    q = {**WORK_Q, "continuation": CONTINUATION_Q, "fast": FAST_Q}
     models = list((named or {}).get("models") or {})
     if models or (named or {}).get("effort"):
         q["named"] = NAMED_Q
@@ -106,7 +86,8 @@ def judge(answers: dict, named: dict | None = None) -> Judgement:
     level = math.ceil(score - 0.05) if importance == 2 else round(score)
     models = list((named or {}).get("models") or {})
     return Judgement(_top(answers["category"]), min(5, max(1, level + 1)), importance,
-                     float(answers["continuation"]["noul"]), float(answers["fast"]["noul"]) >= 0.5,
+                     float((answers.get("continuation") or {}).get("noul", 0.0)),
+                     float((answers.get("fast") or {}).get("noul", 0.0)) >= 0.5,
                      _top(answers["named"]) if "named" in answers else "mention",
                      _top(answers["which"]) if "which" in answers else models[0] if models else "")
 
@@ -119,10 +100,6 @@ def switch_pays(old, new, prefix: int) -> bool:
     return saved * SWITCH_HORIZON >= prefix * new[0] * CACHE_WRITE_RATIO  # once: the prefix written to the new cache
 
 
-def task_questions(options: dict) -> dict:
-    return {"model": {"type": "choice", "instructions": TASK_MODEL_INSTR, "criteria": options}, "effort": EFFORT_Q}
-
-
 def build_state(prompt: str, recent: list, send_context: bool) -> dict:
     prompt = prompt[:CAP_CHARS]
     if not send_context:
@@ -131,15 +108,10 @@ def build_state(prompt: str, recent: list, send_context: bool) -> dict:
 
 
 def task_state(goal: str, context: str, send_context: bool) -> dict:
-    state = {"task": (goal or "")[:CAP_CHARS]}
+    state = {"prompt": (goal or "")[:CAP_CHARS]}
     if send_context and context:
         state["context"] = context[: CAP_CHARS // 2]
     return state
-
-
-def effort_of(answers: dict) -> tuple[str, float]:
-    score = float(answers["effort"].get("score", 1.0))
-    return EFFORTS[min(max(int(round(score)), 0), 3)], score
 
 
 @dataclass
@@ -157,12 +129,3 @@ class Decision:
         if self.ms:
             parts.append(f"{self.ms}ms")
         return " · ".join(parts)
-
-
-def pick_task(answers: dict, keys: list) -> dict:
-    """Subagent pick: Jev's argmax over allowed models (no hysteresis: each task is new)."""
-    probs = answers["model"]["probabilities"]
-    ranked = sorted(keys, key=lambda k: -float(probs.get(k, 0.0)))
-    effort, _ = effort_of(answers)
-    return {"choice": ranked[0], "confidence": float(probs.get(ranked[0], 0.0)),
-            "runner_up": ranked[1] if len(ranked) > 1 else None, "effort": effort}

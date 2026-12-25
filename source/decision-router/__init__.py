@@ -7,7 +7,7 @@ user allowed.
               within the session provider, when the agent cannot be found); post_api_request logs what ran;
               transform_llm_output adds a one-line header. Fails open: any error leaves the turn unchanged.
   subagents   delegation backend "decision" (delegation.backend: decision): a model named by the user is used as is,
-              else the Decision API picks per task. API failure -> the default delegation route.
+              else each task is judged and picked by the same rules, with the local model as a free candidate.
   /router        status, setup, model (re-pick allowed models and the local model), doctor, on/off, quiet, context, report.
 """
 from __future__ import annotations
@@ -327,6 +327,12 @@ def _user_text(msg) -> str:
     return str(msg or "")
 
 
+def _has_images(content) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(p, dict) and p.get("type") in {"image_url", "input_image", "image"} for p in content
+    )
+
+
 def on_pre_llm_call(**kw):
     """Remember the user's text for this turn; Jev is asked by the middleware once the provider is known."""
     if not _cfg("enabled", False):
@@ -338,16 +344,30 @@ def on_pre_llm_call(**kw):
     rule = _project_route(session_id)
     if rule == EXCLUDED:
         return None
+    if not session_id or not turn_id:
+        return None
     text = _user_text(kw.get("user_message")).strip()
-    if not text or text.startswith("/") or not session_id or not turn_id:
+    # shortcut: Hermes binds the image cost before this hook; retain the live model until images leave the context.
+    has_images = any(_has_images(content) for content in (
+        kw.get("user_message"), *(m.get("content") for m in kw.get("conversation_history") or () if isinstance(m, dict)),
+    ))
+    if not has_images and (not text or text.startswith("/")):
         return None
     with _lock:
         s = _session.setdefault(session_id, {"recent": [], "current": None})
-        _turn[turn_id] = {"state": pol.build_state(text, s["recent"], bool(_cfg("send_context", True))),
-                          "manual": _manual_main(text), "pin": rule}
-        s["recent"] = (s["recent"] + [text])[-2:]
+        if has_images:
+            s.pop("assigned", None)
+            s.pop("fast", None)
+            _turn[turn_id] = {"skip": "문맥에 이미지가 있어 현재 모델 유지"}
+        else:
+            _turn[turn_id] = {"state": pol.build_state(text, s["recent"], bool(_cfg("send_context", True))),
+                              "manual": _manual_main(text), "pin": rule}
+        if text:
+            s["recent"] = (s["recent"] + [text])[-2:]
         for k in list(_turn)[: max(0, len(_turn) - _MAX_TURNS)]:
             _turn.pop(k, None)
+    if has_images:
+        return None
     # The provider can only change before the request is built, so with a live agent decide (and switch) now.
     agent = _find_agent(session_id)
     if agent is not None:
@@ -431,6 +451,14 @@ def _guarded_decide(data: dict, session_id: str, agent=None, provider: str = "",
         logger.warning("decision-router turn routing failed: %s", exc, exc_info=True)
 
 
+def _judged(j, answers: dict) -> dict:
+    """Basis text and numbers record for a judgement, shared by main turns and subagent tasks."""
+    basis = f"{sel.CATEGORIES.get(j.category, '기타')} · 난이도 {j.difficulty} · 중요도 {pol.IMPORTANCE[j.importance]}"
+    return {"basis": basis,
+            "record": {"category": j.category, "difficulty": j.difficulty, "importance": j.importance,
+                       "score": [round(float(answers[k]["score"]), 3) for k in ("difficulty", "importance")]}}
+
+
 def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) -> None:
     """Judge the turn and store data["decision"]. With a live agent every allowed provider is a candidate and the agent
     is moved to the chosen one; without it only the session provider's models are."""
@@ -443,6 +471,7 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
         return
     s = _session.setdefault(session_id, {"recent": [], "current": None})
     assigned = s.pop("assigned", None)  # the model named for delegated work: kept only while the request continues
+    fast_prev = s.pop("fast", False)  # a fast request: kept only while the request continues
     if s.get("agent_key") != live:  # first turn, or the user changed the model by hand: this is the new baseline
         s.update(base=live, current=None, effort=None, agent_key=live)
     data["session_model"] = s["base"].split("/", 1)[1]
@@ -490,14 +519,13 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
         data["error"] = exc.reason()
         return
     j = pol.judge(r.answers, named)
+    s["fast"] = j.fast or (j.cont >= pol.CONT_HOLD and fast_prev)
     table = sel.facts(cands, aa, ab, j.category, j.difficulty)
     level = sel.need(j.difficulty, j.importance)
     kept = router.drop_low_quota({router.key(c): c for c in cands}, usage)
-    label = sel.CATEGORIES.get(j.category, "기타")
-    judged = {"basis": f"{label} · 난이도 {j.difficulty} · 중요도 {pol.IMPORTANCE[j.importance]}",
-              "record": {"category": j.category, "difficulty": j.difficulty, "importance": j.importance,
-                         "score": [round(float(r.answers[k]["score"]), 3) for k in ("difficulty", "importance")],
-                         "cont": round(j.cont, 3), "fast": j.fast, "intent": j.intent, "from": data["from_key"]}}
+    judged = _judged(j, r.answers)
+    judged["record"].update(cont=round(j.cont, 3), fast=j.fast, intent=j.intent)
+    judged["record"]["from"] = data["from_key"]
     tags = _stale_tags()
     if j.cont >= pol.CONT_HOLD and assigned:
         s["assigned"] = assigned
@@ -524,11 +552,10 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     if j.fast:
         tags.append("빠른 처리")
     else:  # both subscriptions are flat-rate: among passing models spare the one that is running out faster
-        spared = sel.spared(providers, usage)
-        rested = [p for p in ranked if p[0].split("/", 1)[0] not in spared]
-        if rested and rested[0] != ranked[0]:
+        balanced = sel.balance(ranked, providers, usage)
+        if balanced and balanced[0] != ranked[0]:
             tags.append("구독 균형")
-        ranked = rested or ranked
+        ranked = balanced
     best, last = ranked[0], (s["current"] or live, s.get("effort") or default_effort)
     if last in table and last[0] in kept:
         same = [p for p in ranked if p[0] == last[0]]
@@ -693,34 +720,32 @@ def _make_backend():
 
         @property
         def summary(self) -> str:
-            return "Jev picks each subagent's model and effort from your allowed cloud models and the local model (A/B test results, AA benchmarks, quota)."
+            return "Picks each subagent's model and effort from your allowed cloud models and the local model (A/B test results, AA benchmarks, cost, quota)."
 
         def task_parameters(self, config):
             return {"decision_model": {"type": "string", "description": (
                 "Only when the user named a cloud model for this task: its allowed id 'provider/model'. "
-                "Omit it to let Jev choose.")},
+                "Omit it to let Decision Router choose.")},
                 "decision_effort": {"type": "string", "enum": list(pol.EFFORTS), "description": (
                     "Only when the user named a reasoning effort for this task.")},
-                "decision_tier": {"type": "string", "enum": ["L", "A"], "description": (
-                    "L (local first): use for low- to medium-complexity implementation, including multi-file work, "
-                    "when YOU fixed the design and will verify it. Give exact editable files, interfaces, acceptance "
-                    "criteria and a 'Test command: <cmd>' line in context. A (default): Jev chooses among the allowed "
-                    "cloud models and the local model; "
-                    "use for open design, root-cause analysis or risky work.")},
                 "decision_retry_of": {"type": "string", "description": (
                     "Retry or resume the same goal using the latest Route-ID from its route label or task_attempts "
                     "after recording failure or a resume reason with task_verify. Omit decision_model and manual tags. "
-                    "The router keeps L until the third local failure, then uses A and excludes failed models on this task only.")}}
+                    "The local model gets three tries (one without a 'Test command:' line), then a cloud model takes over; "
+                    "models that failed are left out for this task only.")}}
 
         def description(self, config):
-            return ("Jev routes every task: it picks the model and reasoning effort from the user's allowed models "
-                    "(no model argument needed). Children cannot ask the user, so add this line to each task's "
+            return ("Decision Router picks every task's model and reasoning effort from the user's allowed models and the "
+                    "local model, by how hard and important the goal and context are (no model argument needed). For "
+                    "implementation, put the editable files, interfaces, acceptance criteria and a 'Test command: <cmd>' "
+                    "line in context. Children cannot ask the user, so add this line to each task's "
                     f"context: \"{CHILD_PROTOCOL}\" When a result starts with {router.NEEDS_INPUT}, ask the user "
                     "with clarify and run the task again with the answer added to its context. When a result's "
                     f"route label starts with '{LOCAL_LABEL}', verify it yourself before using it: run its test "
                     "command, check that only the allowed files changed (git status/diff), and review the diff for "
-                    "scope, error handling and duplication. For a route with a Route-ID, call decision_router_models "
-                    "action=task_verify with attempt_id and passed (boolean) after your review, even on success. "
+                    "scope, error handling and duplication, then call decision_router_models action=task_verify with the "
+                    "label's Route-ID as attempt_id and passed (boolean), even on success. For other routes record only a "
+                    "result that failed your check (passed=false). "
                     "Retry failures via decision_retry_of with the previous ID, same card and failure evidence. Preserve "
                     "user edits and remove only rejected changes when needed. If the result has no route label "
                     "(e.g. timeout or background launch), use decision_router_models action=task_attempts with the exact "
@@ -759,8 +784,9 @@ def _make_backend():
             local = _local_route()
             if local:
                 cands.pop(router.key(local), None)  # the local route must pass its guards, not enter as a cloud pick
+            fast = (_session.get(_parent_session_id()) or {}).get("fast")
             if retry_of:
-                return _retry_task(task, cands, default, local)
+                return _retry_task(task, cands, default, local, fast=fast)
             # What the user named in the message itself, in case the parent agent left it out of the task.
             assigned = (_session.get(_parent_session_id()) or {}).get("assigned") or {}
             named = task.get("decision_model") or ""
@@ -779,10 +805,8 @@ def _make_backend():
                                       {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "manual": True,
                                        "effort": effort or None})
             if not result:
-                result = _route_task(task, cands, default, local)
-                effort = effort or (assigned.get("effort") or "")
-                if effort and "base_url" not in result:  # a named effort without a model; the local model has only one
-                    result["reasoning_effort"] = effort
+                result = _route_task(task, cands, default, local,
+                                     effort=effort or (assigned.get("effort") or ""), fast=fast)
             if local:
                 # An inherited fallback must not send a task to the local model without checking its budget and lease.
                 fallbacks = result.get("fallback_providers", config.get("fallback_providers"))
@@ -1063,7 +1087,7 @@ def _verify_task(session: str, attempt_id, passed, disposition=None) -> str:
     return _ok(attempt_id=attempt_id, **result)
 
 
-def _retry_task(task: Mapping, cands: dict, default: dict, local: dict | None) -> dict:
+def _retry_task(task: Mapping, cands: dict, default: dict, local: dict | None, fast=False) -> dict:
     from agent.delegation_provider import DelegationRouteError
     session, retry_of = _parent_session_id(), task.get("decision_retry_of")
     text = f"{task.get('goal') or ''}\n{task.get('context') or ''}"
@@ -1082,14 +1106,15 @@ def _retry_task(task: Mapping, cands: dict, default: dict, local: dict | None) -
         if any(r.get("retry_of") == retry_of for r in rows):
             raise DelegationRouteError("이미 재시도한 Route-ID입니다. task_attempts에서 가장 최근 시도를 찾으세요")
         failures = previous["local_failures"] + bool(failed and previous.get("local"))
-        retry_local = bool(previous.get("local")) and failures < LOCAL_MAX_FAILURES
+        again = bool(previous.get("local")) and failures < LOCAL_MAX_FAILURES and \
+            (failures == 0 or router.has_test_command(text))
         excluded = set(previous["excluded_models"])
         if failed:
             excluded.add(previous["model"])
-        return _route_task({**task, "decision_tier": "L" if retry_local else "A"},
-                           {k: c for k, c in cands.items() if k not in excluded}, default, local,
-                           {"session": session, "retry_of": retry_of, "local_failures": failures,
-                            "excluded_models": sorted(excluded)})
+        return _route_task(task, {k: c for k, c in cands.items() if k not in excluded}, default, local,
+                           effort=task.get("decision_effort") or "", fast=fast,
+                           retry={"session": session, "retry_of": retry_of, "local_failures": failures,
+                                  "excluded_models": sorted(excluded)}, again=again)
 
 
 def _record_task(route: dict, row: dict) -> dict:
@@ -1101,52 +1126,53 @@ def _record_task(route: dict, row: dict) -> dict:
     if not saved:
         from agent.delegation_provider import DelegationRouteError
         raise DelegationRouteError("Jev 시도를 저장하지 못했습니다. 기록 없이 위임하지 않습니다")
-    return {**route, "label": f"{route['label']} · Route-ID {attempt_id}", "fallback_providers": []}
+    out = {**route, "label": f"{route['label']} · Route-ID {attempt_id}"}
+    if row.get("local") or row.get("retry_of"):
+        out["fallback_providers"] = []
+    return out
 
 
-def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None, retry: dict | None = None) -> dict:
+def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None, effort: str = "", fast=False,
+                retry: dict | None = None, again: bool = False) -> dict:
     from agent.delegation_provider import DelegationRouteError
-    tier = "L" if task.get("decision_tier") == "L" else "A"
-    row = {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "tier": tier}
-    session = retry["session"] if retry else _parent_session_id() if tier == "L" else ""
+    row = {"ts": round(time.time()), "kind": "task", "task": task.get("index")}
+    session = retry["session"] if retry else _parent_session_id()
     if session:
         row.update(retry or {"session": session, "local_failures": 0, "excluded_models": []},
                    attempt_id=uuid4().hex, goal_key=_task_goal_key(task.get("goal") or ""))
 
     note = ""
-    if tier == "L":
-        reason = "로컬 모델 미설정" if session else "부모 세션 식별 불가"
-        if local and session:
+
+    def take_local(why: str):
+        nonlocal note
+        if not session:
+            reason = "부모 세션 식별 불가"
+        elif not local:
+            reason = "로컬 모델 미설정"
+        else:
             reason = _local_unavailable(local, task)
-            if not reason and not router.has_test_command(f"{task.get('goal') or ''}\n{task.get('context') or ''}"):
-                reason = "테스트 명령 없음"
             if not reason:
-                result, reason = _go_local(task, local, row, "L 등급")
+                result, reason = _go_local(task, local, row, why)
                 if result:
                     return result
-        note = f" · {LOCAL_LABEL} 불가({reason})"
-    elif retry and retry["local_failures"] >= LOCAL_MAX_FAILURES:
-        note = f" · 로컬 {retry['local_failures']}회 실패 → A"
-
-    def _tracked_row():
-        if "attempt_id" in row or not (sid := _parent_session_id()):
-            return row
-        return {**row, "session": sid, "local_failures": 0, "excluded_models": [],
-                "attempt_id": uuid4().hex, "goal_key": _task_goal_key(task.get("goal") or "")}
+        note = f" · 로컬 불가({reason})"
+        return None
 
     local_key = router.key(local) if local else None
-    blocked = bool(retry and local_key and (local_key in (retry.get("excluded_models") or [])
-                                            or (retry.get("local_failures") or 0) >= LOCAL_MAX_FAILURES))
-    configured = {c["provider"] for c in router.load(_config_path()) if router.key(c) != local_key}
-    exhausted = bool(local and not blocked and router.all_low(configured, _usage(configured, block=False)))
-    # L already had its rule-based chance above; only A (Jev's choice) or exhausted subscriptions consider local here.
-    ready = bool(local and not blocked and (exhausted or tier == "A")) and not _local_unavailable(local, task)
-    if ready and exhausted:
-        result, _reason = _go_local(task, local, _tracked_row() if tier == "A" else row, "잔량 부족")
-        if result:
+    excluded = row.get("excluded_models") or []
+    candidate = bool(local and local_key not in excluded)
+    if local and local_key in excluded and not again:
+        note = f" · 로컬 {row.get('local_failures', 0)}회 실패 → 클라우드"
+    if again:
+        if result := take_local("재시도"):
             return result
-        ready = False  # slot taken meanwhile: do not offer local to Jev
-
+        candidate = False
+    elif candidate and not effort:
+        configured = {c["provider"] for c in router.load(_config_path()) if router.key(c) != local_key}
+        if router.all_low(configured, _usage(configured, block=False)):
+            if result := take_local("잔량 부족"):
+                return result
+            candidate = False  # slot taken meanwhile: local is no longer a candidate
     if not cands:
         if retry or local or note:
             raise DelegationRouteError(f"사용할 수 있는 클라우드 후보가 없습니다{note}")
@@ -1156,34 +1182,66 @@ def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None, r
     usage = _usage(providers, block=False)
     kept = router.drop_low_quota(cands, usage)
     skipped = providers - {c["provider"] for c in kept.values()}
-    options = router.options(list(kept.values()), _aa(block=False), usage, _effort(), _extra(), _ab(block=False))
-    if tier == "A" and ready and local_key:
-        options[local_key] = router.local_option(local["model"], _aa(block=False), _extra(), _ab(block=False),
-                                                 _cfg("local_ab_name", ""))
+    aa, ab = _aa(block=False), _ab(block=False)
+
+    def error_path(reason: str) -> dict:
+        if retry or (local and (default.get("base_url") or
+                                f"{default.get('provider')}/{default.get('model')}" not in kept)):
+            return _record_task({**next(iter(kept.values())),
+                                 "label": f"router 실패({reason}) → 허용 목록 첫 후보{note}"},
+                                {**row, "error": reason})
+        return _record_task({**default, "label": f"router 실패({reason}) → 기본 경로{note}"},
+                            {**row, "error": reason})
+
+    if not sel.facts(list(cands.values()), aa, ab, "other", 1):
+        return error_path("AA 점수 없음")
+
     try:
-        state = pol.task_state(task.get("goal") or "", task.get("context") or "", bool(_cfg("send_context", True)))
-        r = _ask(state, pol.task_questions(options), float(_cfg("task_timeout_s", TASK_TIMEOUT)))
-        p = pol.pick_task(r.answers, list(options))
+        r = _ask(pol.task_state(task.get("goal") or "", task.get("context") or "", bool(_cfg("send_context", True))),
+                 pol.WORK_Q, float(_cfg("task_timeout_s", TASK_TIMEOUT)))
+        j = pol.judge(r.answers)
+        judged = _judged(j, r.answers)
+        basis = judged["basis"]
+        row.update(judged["record"], jev_ms=r.ms, jev_tokens=r.usage.get("input_tokens"))
     except api.DecisionError as exc:
-        error = exc.reason()
-        # For tracked work the fallback must be a known, still-eligible model (never an inherited route).
-        if session or (local and (default.get("base_url") or
-                                  f"{default.get('provider')}/{default.get('model')}" not in kept)):
-            return _record_task({**next(iter(kept.values())), "label": f"router 실패({error}) → 허용 목록 첫 후보{note}"},
-                                {**row, "error": error})
-        return _record_task({**default, "label": f"router 실패({error}) → 기본 경로{note}"}, {**row, "error": error})
-    if local_key and p["choice"] == local_key:
-        result, _reason = _go_local(task, local, _tracked_row(), f"Jev 선택 {round(p['confidence'] * 100)}%")
-        if result:
+        j = pol.Judgement("other", 5, 1, 0.0, False)
+        basis = f"판단 실패({exc.reason()}) → 난이도 5로 처리"
+        row["error"] = exc.reason()
+
+    table = sel.facts(list(cands.values()), aa, ab, j.category, j.difficulty)
+    if candidate:
+        if lf := sel.local_fact(local["model"], aa, ab, _cfg("local_ab_name", ""), j.category, j.difficulty):
+            table[(local_key, "")] = lf
+    tags = ["빠른 처리"] if fast else []
+
+    def pick(with_local: bool, use_effort: str = effort) -> list:
+        def usable(p):
+            if p[0] == local_key:
+                return with_local and not use_effort
+            return p[0] in kept and (not use_effort or p[1] == use_effort)
+        ranked = sel.choose(table, sel.need(j.difficulty, j.importance), usable, fast)
+        if not fast:
+            balanced = sel.balance(ranked, providers, usage)
+            if balanced and balanced[0] != ranked[0] and "구독 균형" not in tags:
+                tags.append("구독 균형")
+            ranked = balanced
+        return ranked
+
+    ranked = pick(candidate)
+    if not ranked and effort:
+        ranked = pick(candidate, "")
+    if ranked and ranked[0][0] == local_key:
+        if result := take_local(basis):
             return result
-        p = pol.pick_task(r.answers, [k for k in options if k != local_key])  # slot taken: best cloud from same answers
-    c = kept[p["choice"]]
-    runner = f" · 차순위 {p['runner_up'].split('/', 1)[-1]}" if p["runner_up"] else ""
+        ranked = pick(False)
+    if not ranked:
+        return error_path("AA 점수 없음")
+    c = kept[ranked[0][0]]
     quota_note = f" · 잔량 {router.LOW_QUOTA}% 미만 제외: {', '.join(sorted(skipped))}" if skipped else ""
-    return _record_task({"provider": c["provider"], "model": c["model"], "reasoning_effort": p["effort"],
-                         "label": f"router {round(p['confidence'] * 100)}%{runner}{quota_note}{note}"},
-                        {**row, "effort": p["effort"], "confidence": round(p["confidence"], 3),
-                         "runner_up": p["runner_up"], "jev_ms": r.ms, "jev_tokens": r.usage.get("input_tokens")})
+    label = "router " + " · ".join([basis, *tags, *_stale_tags()]) + quota_note + note
+    effort = effort or ranked[0][1]
+    return _record_task({"provider": c["provider"], "model": c["model"], "reasoning_effort": effort, "label": label},
+                        {**row, "effort": effort})
 
 
 # ── tool: allowed-model list (first-setup picker, status) ─────────────────────
@@ -1294,7 +1352,7 @@ def _models(args: dict, session_id: str = "", **_) -> str:
         return _ok(saved=len(cands), path=str(_config_path()), local_alias=_local_alias(), **({"aa": note} if note else {}))
     if action == "status":
         return _ok(**_aa_status(_aa()))
-    if action == "options":  # what Jev sees for subagent picks (for reports and checks)
+    if action == "options":  # facts per allowed model (for reports and checks)
         cands = router.load(_config_path())
         if not cands:
             return _ok(error="no candidate models saved; run setup (action=widget) first")
@@ -1323,8 +1381,8 @@ MODELS_SCHEMA = {
     "name": "decision_router_models",
     # First sentence = the deferred catalog line (80-char cap): it must tell any routed model to open the picker.
     "description": ("decision-router models: user (re)picks models -> action=widget, show the picker. action=status reports whether AA_API_KEY is set and AA data loads "
-                    "(never the key) with a Korean help text. action=options shows the facts Jev sees per allowed "
-                    "model (AA scores, price, quota). action=widget writes a checkbox picker (desktop; the saved "
+                    "(never the key) with a Korean help text. action=options shows each allowed "
+                    "model's AA scores, price and quota. action=widget writes a checkbox picker (desktop; the saved "
                     "list is preselected, so the user can reopen it any time to edit) and returns a ::preview line "
                     "to put alone on its own line; its Save button sends 'decision-router save {json}' (candidates plus "
                     "local_alias). action=available lists models authenticated in THIS Hermes plus the selectable "
@@ -1507,50 +1565,23 @@ def router_command(raw_args: str = "", session_id: str = "", session_key: str = 
 
 # ── registration ──────────────────────────────────────────────────────────────
 
-def _rebind_image_cost_after_hooks() -> None:
-    """Hermes binds the per-image token price before pre_llm_call, and hooks run on a copied context, so a model
-    switched there keeps the old model's price (Opus ~10k/image vs local 1.5k) and preflight compression misfires.
-    Re-bind on the turn thread right after the hooks. shortcut: wraps a private Hermes function and does nothing if
-    it is renamed; drop when Hermes re-binds after pre_llm_call itself."""
-    try:
-        from agent import turn_context as tc
-        from agent.image_token_cost import bind_image_token_cost
-    except Exception:
-        return
-    orig = getattr(tc, "_collect_pre_llm_call_context", None)
-    if orig is None or getattr(orig, "_router_rebind", False):
-        return
-
-    def wrapped(agent, *args, **kwargs):
-        result = orig(agent, *args, **kwargs)
-        try:
-            bind_image_token_cost(agent)
-        except Exception as exc:
-            logger.debug("decision-router: image cost re-bind failed: %s", exc)
-        return result
-
-    wrapped._router_rebind = True
-    tc._collect_pre_llm_call_context = wrapped
-
-
 def _parent_guidance(info: Mapping) -> str:
     if (info.get("platform") == "subagent" or _delegation_backend() != "decision" or not _local_alias()
             or _project_route(info.get("session_id") or "")):
         return ""
-    return ("# Jev 로컬 구현 위임\n"
-            "- 코드를 수정하기 전에, 설계·허용 파일·합격 기준·테스트가 확정된 구현은 직접 하지 말고 `decision_tier: L`로 위임하세요. "
-            "여러 파일도 검수할 수 있으면 L입니다. 한두 줄·설정값 수정은 직접, 미정 설계·원인 분석·고위험 작업은 A를 사용하세요.\n"
+    return ("# 구현 위임\n"
+            "- 코드를 수정하기 전에, 설계·허용 파일·합격 기준·테스트가 확정된 구현은 직접 하지 말고 위임하세요. "
+            "한두 줄·설정값 수정은 직접 합니다. 모델은 난이도와 중요도로 자동 선택되고, 쉬운 일은 구독을 쓰지 않는 로컬 모델이 맡습니다.\n"
             "- 카드에 목표·허용 파일·인터페이스·합격 기준·`Test command:`를 적고, 부모가 테스트·변경 범위를 직접 검증하세요.\n"
             "- 이 위임은 Ponytail과 충돌하지 않습니다. 변경 범위는 늘리지 않고 부모의 설계·검증은 유지하며, "
             "구현에 드는 구독 토큰을 줄입니다.\n"
-            "- Route-ID가 있으면 부모 검증 결과를 `decision_router_models`의 `task_verify`로 기록하세요. "
+            "- 로컬 결과의 검증 판정과 실패한 결과는 Route-ID로 `decision_router_models`의 `task_verify`에 기록하세요. "
             "실패 재시도는 같은 카드에서 `decision_retry_of`로 연결하세요.")
 
 
 def register(ctx):
     global _ctx
     _ctx = ctx
-    _rebind_image_cost_after_hooks()
     root = Path(__file__).parent
     ctx.register_tool(name="decision_router_models", toolset="decision_router", schema=MODELS_SCHEMA, handler=_models)
     ctx.register_hook("pre_llm_call", on_pre_llm_call)

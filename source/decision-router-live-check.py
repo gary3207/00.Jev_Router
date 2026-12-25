@@ -68,15 +68,10 @@ print("no key: changed=", res.changed, "model=", res.payload["model"], "| header
 
 
 def fake(state, questions, **kw):
-    if "model" in questions:  # subagent task
-        keys = list(questions["model"]["criteria"])
-        answers = {"model": {"type": "choice", "probabilities": {keys[0]: 0.9, keys[1]: 0.1}},
-                   "effort": {"type": "score", "score": 0, "probabilities": {}}}
-    else:
-        answers = {"category": {"type": "choice", "probabilities": {"other": 1.0}},
-                   **{k: {"type": "score", "score": 0, "probabilities": {}} for k in ("difficulty", "importance")},
-                   **{k: {"type": "noul", "noul": 0.0} for k in ("continuation", "fast")}}
-    return mod.api.DecisionResult(answers=answers, usage={"input_tokens": 50}, ms=210)
+    answers = {"category": {"type": "choice", "probabilities": {"other": 1.0}},
+               **{k: {"type": "score", "score": 0, "probabilities": {}} for k in ("difficulty", "importance")},
+               **{k: {"type": "noul", "noul": 0.0} for k in ("continuation", "fast")}}
+    return mod.api.DecisionResult(answers={k: answers[k] for k in questions}, usage={"input_tokens": 50}, ms=210)
 
 
 res, out = turn("turn-b", fake)

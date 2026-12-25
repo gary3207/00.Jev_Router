@@ -51,7 +51,7 @@ def summarize(rows: list) -> dict:
     s = {"calls": 0, "turns": 0, "by_model": {}, "switches": 0, "switch_turns": 0, "switch_loss": 0.0,
          "actual": 0.0, "baseline": 0.0, "jev": 0.0,
          "prompt": 0, "cache": 0, "jev_ms": [], "down": [0, 0.0, 0.0], "up": [0, 0.0, 0.0], "unrouted": 0,
-         "unpriced": 0, "tasks": 0, "task_models": {}, "task_fail": 0, "local_done": {}, "tier_l": 0,
+         "unpriced": 0, "tasks": 0, "task_models": {}, "task_fail": 0, "local_done": {}, "local": 0,
          "first_local": 0, "first_reviewed": 0, "first_passed": 0, "legacy_local": 0}
     prev_prompt, prev_key, verdicts, first_local = {}, {}, {}, []
     for r in rows:
@@ -64,12 +64,11 @@ def summarize(rows: list) -> dict:
             continue
         if r.get("kind") == "task":
             s["tasks"] += 1
-            is_l = r.get("tier") == "L" or r.get("local") == "L 등급"  # older rows only recorded successful L routing
-            s["tier_l"] += is_l
-            if is_l and r.get("local") and not r.get("retry_of"):
-                if attempt_id := r.get("attempt_id"):
-                    first_local.append(attempt_id)
-                else:
+            if r.get("local"):
+                s["local"] += 1
+                if r.get("attempt_id") and not r.get("retry_of"):
+                    first_local.append(r["attempt_id"])
+                elif not r.get("attempt_id") and (r.get("tier") == "L" or r.get("local") == "L 등급"):
                     s["legacy_local"] += 1  # historical rows cannot distinguish first attempts from retries
             if r.get("error"):
                 s["task_fail"] += 1
@@ -133,12 +132,12 @@ def summarize(rows: list) -> dict:
 
 
 def delegation_summary(s: dict) -> str:
-    total, tier_l = s["tasks"], s["tier_l"]
+    total, local = s["tasks"], s["local"]
     first, reviewed, passed = s["first_local"], s["first_reviewed"], s["first_passed"]
-    share = f"{tier_l}/{total} ({tier_l / total:.0%})" if total else "집계 없음"
+    share = f"{local}/{total} ({local / total:.0%})" if total else "집계 없음"
     success = f"{passed}/{reviewed} ({passed / reviewed:.0%})" if reviewed else "검증 기록 없음"
     resumed = s["first_resumed"]
-    return (f"최근 7일 위임 시도 {total}건 · L {share}\n"
+    return (f"최근 7일 위임 시도 {total}건 · 로컬 {share}\n"
             f"로컬 첫 시도 검증 합격 {success} · 미검증 {first - reviewed - resumed}건"
             + (f" · 판정 없는 재개 {resumed}건" if resumed else "")
             + (f" · 순서 미확인 이전 L 기록 {s['legacy_local']}건" if s["legacy_local"] else ""))

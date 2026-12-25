@@ -1,5 +1,5 @@
-"""Stage-2 pilot runner: frontier designs (task cards + tests), Jev delegates decision_tier L to the local model,
-then this script verifies like the parent should (tests, hidden tests, scope), retries once locally, then uses A. This historical benchmark is not the production retry policy.
+"""Stage-2 pilot runner: frontier designs (task cards + tests), a #sub: tag sends them to the local model (tier L), then
+this script verifies like the parent should (tests, hidden tests, scope), retries once locally, then uses A (automatic). This historical benchmark is not the production retry policy.
 
 Usage (Mac): python3 run_pilot.py T01 [T02 ...] | all. Logs and workspaces default to ~/.hermes/cache/scratch/.
 """
@@ -25,6 +25,7 @@ PY = "/usr/bin/python3"  # the Python 3.9 the cards promise
 RUN_TIMEOUT = 2400
 CHILD_PROTOCOL = ("If you cannot finish without a decision only the user can make, do not guess: stop and make your "
                   "whole final answer one line 'NEEDS_INPUT: <one concise question>'.")
+LOCAL_TAG = os.environ.get("PILOT_LOCAL_TAG", "#sub:glimmer")  # local_alias without "local-"
 MAIN_TAG = "#openai-codex/gpt-6.1-terra"  # relay only; the designer/reviewer role is this pilot script + Opus
 
 
@@ -56,8 +57,8 @@ def setup(t):
     return ws
 
 
-def context(t, ws, retry_file=None):
-    lines = [f"Files you may change: {', '.join(t['allowed'])}", f"Test command: cd {ws} && {test_cmd(t)}"]
+def context(t, ws, tier, retry_file=None):
+    lines = [LOCAL_TAG] * (tier == "L") + [f"Files you may change: {', '.join(t['allowed'])}", f"Test command: cd {ws} && {test_cmd(t)}"]
     if retry_file:
         lines.append(f"Your previous attempt failed verification. Read {retry_file} first and fix the cause; "
                      "keep the parts that were right.")
@@ -70,8 +71,7 @@ def relay(t, ws, tier, retry_file=None):
               f"with one task whose fields are copied verbatim from the JSON below, then reply with three lines "
               f"'ROUTE: <the task route label>', 'MODEL: <model it ran on>', 'STATUS: <status>' followed by the "
               f"child's final answer verbatim.\n"
-              + json.dumps({"goal": goal, "context": context(t, ws, retry_file), "decision_tier": tier},
-                           ensure_ascii=False, indent=1))
+              + json.dumps({"goal": goal, "context": context(t, ws, tier, retry_file)}, ensure_ascii=False, indent=1))
     qf = WORK / f"{t['id']}.{tier}.{int(time.time())}.prompt.txt"
     qf.write_text(prompt, encoding="utf-8")
     t0 = time.time()

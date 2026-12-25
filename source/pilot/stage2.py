@@ -39,7 +39,7 @@ def grade(key, tier, child, route, *outside_writes):
                               from sessions s join session_model_usage u on u.session_id = s.id
                               where s.parent_session_id = ? and s.id = ? and u.task = '' and u.api_call_count > 0""",
                            (parent, child)).fetchall()
-    if len(usage) != 1 or (tier == "L" and (Path(usage[0][0]).name != expected or not route.startswith("로컬(L 등급)"))):
+    if len(usage) != 1 or (tier == "L" and (Path(usage[0][0]).name != expected or not route.startswith("로컬("))):
         raise SystemExit(f"{key}: unverified {tier} route: {usage}, {route}")
     model, calls, secs = usage[0]
     ws = pilot.WORK / key

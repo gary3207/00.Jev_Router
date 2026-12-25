@@ -140,20 +140,8 @@ def ab_rows(model: str, rows, name: str = "") -> list:
     return [r for r in rows or [] if aa_slug(r["name"].lower().replace(" ", "-"), "max") == aa_slug(model, "max")]
 
 
-def ab_text(model: str, rows, name: str = "") -> str:
-    """'실측 정답률(우선) ...' from the A/B rows, efforts low/medium/high/xhigh first."""
-    order = {e: i for i, e in enumerate(TABLE_EFFORTS)}
-    parts = []
-    for r in sorted(ab_rows(model, rows, name), key=lambda r: order.get(r["effort"], len(order))):
-        got = {c: [sum(x) for x in zip(*levels)] for c, levels in r["levels"].items()}
-        ok, asked = map(sum, zip(*got.values()))
-        parts.append(f"{r['effort']} {ok}/{asked}(코딩 {got['coding'][0]}/{got['coding'][1]}, "
-                     f"추론 {got['reasoning'][0]}/{got['reasoning'][1]})")
-    return "실측 정답률(우선) " + "; ".join(parts) if parts else ""
-
-
-def options(candidates: list, aa: dict, usage: dict, effort: str, extra: dict = None, ab=()) -> dict:
-    """Jev choice options {provider/model: one-line facts}; aa/extra keyed by AA slug, usage by provider."""
+def options(candidates: list, aa: dict, usage: dict, effort: str, extra: dict = None) -> dict:
+    """{provider/model: one-line facts} for action=options; aa/extra keyed by AA slug, usage by provider."""
     extra = extra or {}
     out = {}
     for c in candidates:
@@ -166,22 +154,8 @@ def options(candidates: list, aa: dict, usage: dict, effort: str, extra: dict = 
             bench = f"AA[{name}] {table}" + (f" | ${p[0]:g}/${p[1]:g}/Mtok" if p else "")
         else:
             bench = bench_text(aa.get(slug), extra.get(slug))
-        quota = quota_text(usage.get(c["provider"]))
-        measured = ab_text(c["model"], ab) if ab else ""
-        if measured:
-            out[key(c)] = f"{measured} | 보조 {bench} | {quota}"
-        elif ab:
-            out[key(c)] = f"실측 없음 | {bench} | {quota}"
-        else:
-            out[key(c)] = f"{bench} | {quota}"
+        out[key(c)] = f"{bench} | {quota_text(usage.get(c['provider']))}"
     return out
-
-
-def local_option(model: str, aa: dict, extra, ab, ab_name: str = "") -> str:
-    slug = aa_slug(model, "max")
-    row = {k: v for k, v in (aa.get(slug) or {}).items() if k != "pricing"}
-    bench = bench_text(row, (extra or {}).get(slug))
-    return f"{ab_text(model, ab, ab_name) or '실측 없음'} | 보조 {bench} | 로컬: 비용 없음, 구독 소모 없음"
 
 
 def all_low(providers, usage: dict) -> bool:

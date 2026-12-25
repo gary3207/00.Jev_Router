@@ -26,7 +26,8 @@ Add `@effort` (low, medium, high, xhigh) after the name if you want. A sentence 
 
 - The tag is recognized anywhere in the delegated task's goal or context.
 - The current local tag is `#sub:glimmer` (`local_alias: local-glimmer`). The old `#sub:qwen4`, `#sub:flash`, and `#sub:glm53` tags do not match the current local alias. For ordinary local-first delegation, see [local model delegation](../README.en.md#local-model-delegation-subagents-only) rather than forcing a manual tag.
-- Sub tags work only when `delegation.backend: decision`. With `default`, Jev never sees delegations, including tagged ones. To enable it: `/router setup`, or on the Mac `hermes config set delegation.backend decision` (current Hermes has no `/delegation` command).
+- Main-turn tags do not apply when the input or conversation context contains an image. To use a different model, select it in Hermes before sending the image.
+- Sub tags work only when `delegation.backend: decision`. With `default`, Decision Router never sees delegations, including tagged ones. To enable it: `/router setup`, or on the Mac `hermes config set delegation.backend decision` (current Hermes has no `/delegation` command).
 
 ## 2. Name rules
 

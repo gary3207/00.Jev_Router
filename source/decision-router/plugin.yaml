@@ -1,5 +1,5 @@
 name: decision-router
-version: 0.22.0
+version: 0.23.0
 description: Picks the model and effort for every main-session turn and subagent task from user-allowed models. A Decision API (Jev) judges the work; A/B results, Artificial Analysis scores, cost and live subscription quota decide. Fails open.
 author: gary3207
 license: MIT

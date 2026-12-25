@@ -26,7 +26,8 @@ Jev가 고르는 모델 대신 내가 고른 모델로 작업하고 싶을 때 `
 
 - 위임 작업의 목표(goal)나 컨텍스트(context) 어디에 있어도 인식합니다.
 - 현재 로컬 태그는 `#sub:glimmer`입니다(`local_alias: local-glimmer`). 예전 `#sub:qwen4`, `#sub:flash`, `#sub:glm53`은 현재 로컬 별칭에 해당하지 않습니다. 일반적인 로컬 우선 위임은 수동 태그 대신 [위임 경로 안내](../README.md#로컬-모델-위임-하위-에이전트-전용)를 따릅니다.
-- 서브 태그는 `delegation.backend: decision`일 때만 동작합니다. `default`이면 태그를 포함해 Jev가 위임을 보지 않습니다. 켜기: `/router setup` 또는 Mac에서 `hermes config set delegation.backend decision`(`/delegation` 명령은 현재 Hermes에 없음).
+- 메인 턴의 입력이나 전달된 대화 문맥에 이미지가 있으면 메인 태그는 적용되지 않습니다. 다른 모델을 쓰려면 이미지를 보내기 전에 Hermes에서 직접 선택하세요.
+- 서브 태그는 `delegation.backend: decision`일 때만 동작합니다. `default`이면 태그를 포함해 Decision Router가 위임을 보지 않습니다. 켜기: `/router setup` 또는 Mac에서 `hermes config set delegation.backend decision`(`/delegation` 명령은 현재 Hermes에 없음).
 
 ## 2. 이름 규칙
 

@@ -101,6 +101,28 @@ class ChooseTest(unittest.TestCase):
         self.assertEqual(sel.facts(cands, aa, ab, "reasoning", 5), {k: fact(50, 0.5, 2, 1)})
         self.assertEqual(sel.facts(cands, aa, ab, "other", 5), {k: fact(50, 0.5, 12, None)})
 
+    def test_local_model_is_free_and_judged_by_its_own_test_row(self):
+        aa = {"muse-glimmer-1-5": {"evaluations": {"artificial_analysis_intelligence_index": 31,
+                                                   "artificial_analysis_engineering_index": 28},
+                                   "artificial_analysis_intelligence_index_cost": {"cost_per_task": {"total_cost": 0.4}},
+                                   "performance_v3": {"mean_output_tokens_per_second": 200}}}
+        row = lambda name, right: {"name": name, "effort": "xhigh", "secs": dict.fromkeys(sel.CATEGORIES, 500),
+                                   "levels": {c: [[1, 1], [0, 0], [0, 0], [0, 0], [right, 4]] for c in sel.CATEGORIES}}
+        ab = [row("Muse Glimmer 1.5", 0), row("Muse Glimmer 1.5 + DFlash", 2)]
+        name = "Muse Glimmer 1.5 + DFlash"
+        self.assertEqual(sel.local_fact("Muse-Glimmer-1.5", aa, ab, name, "coding", 5), fact(28, 0, 100, 2))
+        self.assertEqual(sel.local_fact("Muse-Glimmer-1.5", aa, ab, name, "coding", 4), fact(28, 0, 100, 0))
+        # AA's speed is a cloud host's, not this machine's
+        self.assertEqual(sel.local_fact("Muse-Glimmer-1.5", aa, ab, name, "other", 5), fact(31, 0, float("inf"), None))
+        self.assertIsNone(sel.local_fact("unknown", aa, ab, name, "coding", 1))
+
+    def test_balance_keeps_the_order_and_never_empties_the_list(self):
+        u = lambda week: {"windows": [{"label": "Weekly", "used_percent": week}]}
+        ranked = [("a/x", "low"), ("custom/l", ""), ("b/y", "low")]
+        usage = {"a": u(90), "b": u(60)}
+        self.assertEqual(sel.balance(ranked, {"a", "b"}, usage), ranked[1:])
+        self.assertEqual(sel.balance(ranked[:1], {"a", "b"}, usage), ranked[:1])
+
     def test_spared_provider_by_weekly_quota_only(self):
         u = lambda week, session=0: {"windows": [{"label": "Session", "used_percent": session},
                                                  {"label": "Weekly", "used_percent": week}]}

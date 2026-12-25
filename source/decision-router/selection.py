@@ -102,6 +102,12 @@ def _index(row: dict, category: str):
     return (row.get("evaluations") or {}).get(f"artificial_analysis_{field}_index")
 
 
+def _ab_stats(t: dict, category: str, difficulty: int) -> tuple:
+    """(wrong, secs) of an A/B row up to ``difficulty``; secs is per question over all levels."""
+    levels = t["levels"][category]
+    return sum(n - ok for ok, n in levels[:difficulty]), t["secs"][category] / max(1, sum(n for _, n in levels))
+
+
 def facts(cands: list, aa: dict, ab: list, category: str, difficulty: int) -> dict:
     """{(provider/model, effort): {index, cost, secs, wrong}}; wrong is None when the A/B test did not measure it.
     Pairs without an AA index or cost cannot be judged and are left out."""
@@ -116,15 +122,29 @@ def facts(cands: list, aa: dict, ab: list, category: str, difficulty: int) -> di
                 continue
             t = tested.get(effort)
             if t:
-                levels = t["levels"][category]
-                wrong = sum(n - ok for ok, n in levels[:difficulty])
-                secs = t["secs"][category] / max(1, sum(n for _, n in levels))
+                wrong, secs = _ab_stats(t, category, difficulty)
             else:
                 p, wrong = row.get("performance_v3") or {}, None
                 speed = p.get("mean_output_tokens_per_second")
                 secs = (p.get("mean_time_to_first_answer_token_seconds") or 0) + 500 / speed if speed else float("inf")
             out[router.key(c), effort] = {"index": index, "cost": cost, "secs": secs, "wrong": wrong}
     return out
+
+
+def local_fact(model, aa, ab, name, category, difficulty):
+    """The local model's fact, same keys as a facts() value; None when AA has no base (max) row or index for it.
+    Cost is 0; wrong/secs come from its A/B row (first match) only in a measured category, else None/inf
+    (AA's speed is a cloud host's, not this machine's)."""
+    row = aa.get(router.aa_slug(model, "max")) or {}
+    index = _index(row, category)
+    if index is None:
+        return None
+    wrong, secs = None, float("inf")
+    if category in CATEGORIES:
+        rows = router.ab_rows(model, ab, name)
+        if rows:
+            wrong, secs = _ab_stats(rows[0], category, difficulty)
+    return {"index": index, "cost": 0, "secs": secs, "wrong": wrong}
 
 
 def need(difficulty: int, importance: int) -> int:
@@ -158,3 +178,9 @@ def spared(providers, usage: dict) -> set:
     """Providers whose weekly quota is BALANCE_GAP or more behind the fullest one."""
     left = {p: v for p in providers if (v := _weekly_left(usage.get(p))) is not None}
     return {p for p, v in left.items() if max(left.values()) - v >= BALANCE_GAP}
+
+
+def balance(ranked, providers, usage: dict) -> list:
+    """Ranked pairs without those whose provider is spared, order kept; ranked itself when nothing would be left."""
+    behind = spared(providers, usage)
+    return [p for p in ranked if p[0].split("/", 1)[0] not in behind] or ranked
