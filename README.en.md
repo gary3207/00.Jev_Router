@@ -6,7 +6,7 @@ Picks a model and reasoning effort suited to the work from the **models allowed 
 
 | Target | Method | Model scope |
 |---|---|---|
-| **Each main conversation turn** | The `pre_llm_call` hook asks Jev once per turn for category, difficulty and importance → code picks model and effort from the A/B test, AA scores, cost and quota ([rules](#model-selection-rules-0220-0230)) → moves the session agent if the provider differs ([below](#메인-턴의-provider-전환-060)) → the `llm_request` middleware applies them | All allowed models (mixed providers) |
+| **Each main conversation turn** | The `pre_llm_call` hook asks Jev once per turn for category, difficulty and importance → code picks model and effort from the A/B test, AA scores, cost and quota ([rules](#model-selection-rules-0220-0230)) → moves the session agent if the provider differs ([below](#main-turn-provider-switching-060)) → the `llm_request` middleware applies them | All allowed models (mixed providers) |
 | **Subagent tasks** (`delegate_task`) | The model the user named, if any. Otherwise the `decision` delegation backend (`delegation.backend: decision`) picks per task by the [same rules](#model-selection-rules-0220-0230) as main turns | All allowed models (mixed providers) + the local model |
 
 Scores come from the author's own [A/B test](https://github.com/gary3207/00.Model_AB_Test) and Artificial Analysis (AA). Parts of main-turn routing draw on [okjpg/jev-hermes-router](https://github.com/okjpg/jev-hermes-router) (MIT; see attribution below).
@@ -343,9 +343,10 @@ Provider switching is checked with a real account. It creates an independent `AI
 If `provider`, `model`, and `api_mode` in the output differ from their initial values, the switch occurred. Desktop and CLI chats run in an already-running Hermes process, so this method allows checking plugin changes without restarting.
 
 ## Limitations and risks
-- **Main-turn provider switching depends on private Hermes internals.** See [main-turn provider switching](#메인-턴의-provider-전환-060) for details and the fallback path.
+- **Main-turn provider switching depends on private Hermes internals.** See [main-turn provider switching](#main-turn-provider-switching-060) for details and the fallback path.
 - **Changing models rebuilds the prompt cache.** The rule retaining the model for continuations is intended to reduce this cost. Reports include this loss in costs.
-- **Main-turn model switching does not check context limits.** After a switch, Jev rebinds the per-image token estimate to the new model, but this does not guarantee that the request fits. The fix wraps a private Hermes hook at runtime and is skipped when that function is absent. It does not edit Hermes source files, but it fails the catalog’s `no core override` check in `hermes plugins validate`.
+- **Main-turn model switching does not check context limits.** A request is not guaranteed to fit the new model's context. When the context contains an image, the model is not switched ([why](#main-turn-provider-switching-060)).
+- **The line shown while a turn runs is the pick at the start.** If another model takes over midway it can differ from what ran, so check the status line above the reply for the model actually used. The Desktop plugin uses `useComposerSession`, which is in the Desktop plugin SDK but not described in its documentation. If the line disappears after a Desktop update, check this first.
 - **Session history and the actual model may differ.** Hermes session history retains the session model. Check `usage.jsonl` and the status line for the model actually used.
 - **Models without AA scores are never picked automatically.** If no allowed model has one, main turns are not routed, subtasks use the default delegation route, and the status line or label gives the reason.
 - **Private Hermes functions are used.** These are `list_authenticated_providers` (model listing and save-time validation), `_get_anthropic_max_output`, `_is_pre_thinking_haiku` (Anthropic request adjustment), and `hermes_cli.model_switch.switch_model` and `agent.switch_model` (provider switching). Validation emits warnings, and Hermes updates may break them. If broken, the two Anthropic functions are replaced with safe defaults.
