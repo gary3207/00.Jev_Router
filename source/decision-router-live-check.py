@@ -15,6 +15,7 @@ shutil.copytree(SRC, home / "plugins" / "decision-router", ignore=shutil.ignore_
     "delegation:\n  backend: decision\nagent:\n  reasoning_effort: medium\n")
 (home / "decision-router").mkdir()
 aa = [{"slug": s, "evaluations": {"artificial_analysis_intelligence_index": v},
+       "artificial_analysis_intelligence_index_cost": {"cost_per_task": {"total_cost": a}},
        "pricing": {"price_1m_input_tokens": a, "price_1m_output_tokens": b}}
       for s, v, a, b in [("claude-haiku-5-5-medium", 30, 1, 5), ("claude-opus-5-5-medium", 55, 5, 25),
                          ("gpt-6-sol-medium", 50, 2, 10)]]
@@ -67,11 +68,15 @@ print("no key: changed=", res.changed, "model=", res.payload["model"], "| header
 
 
 def fake(state, questions, **kw):
-    keys = list(questions["model"]["criteria"])
-    return mod.api.DecisionResult(answers={"model": {"type": "choice", "probabilities": {keys[0]: 0.9, keys[1]: 0.1}},
-                                         "effort": {"type": "score", "score": 0, "probabilities": {}},
-                                         "continuation": {"type": "noul", "noul": 0.0},
-                                         "stakes": {"type": "noul", "noul": 0.0}}, usage={"input_tokens": 50}, ms=210)
+    if "model" in questions:  # subagent task
+        keys = list(questions["model"]["criteria"])
+        answers = {"model": {"type": "choice", "probabilities": {keys[0]: 0.9, keys[1]: 0.1}},
+                   "effort": {"type": "score", "score": 0, "probabilities": {}}}
+    else:
+        answers = {"category": {"type": "choice", "probabilities": {"other": 1.0}},
+                   **{k: {"type": "score", "score": 0, "probabilities": {}} for k in ("difficulty", "importance")},
+                   **{k: {"type": "noul", "noul": 0.0} for k in ("continuation", "fast")}}
+    return mod.api.DecisionResult(answers=answers, usage={"input_tokens": 50}, ms=210)
 
 
 res, out = turn("turn-b", fake)

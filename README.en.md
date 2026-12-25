@@ -2,22 +2,21 @@
 
 > 한국어: [README.md](README.md)
 
-TypeSafe **Jev** selects a model and reasoning effort from the **models allowed by the user**. It applies to two targets:
+Picks a model and reasoning effort suited to the work from the **models allowed by the user**. The Decision API (now TypeSafe **Jev**) judges the work. It applies to two targets:
 
 | Target | Method | Model scope |
 |---|---|---|
-| **Each main conversation turn** | The `pre_llm_call` hook calls Jev over HTTP once per turn → if another provider is selected, moves the session agent to that provider (0.6.0, [below](#메인-턴의-provider-전환-060)) → the `llm_request` middleware applies `model`/`effort` | All allowed models (mixed providers) + session model |
-| **Subagent tasks** (`delegate_task`) | The `jev` delegation backend (`delegation.backend: decision`) calls Jev for each task and specifies provider, model, and effort | All allowed models (mixed providers) |
+| **Each main conversation turn** | The `pre_llm_call` hook asks Jev once per turn for category, difficulty and importance → code picks model and effort from the A/B test, AA scores, cost and quota ([rules](#main-conversation-model-selection-0220)) → moves the session agent if the provider differs ([below](#메인-턴의-provider-전환-060)) → the `llm_request` middleware applies them | All allowed models (mixed providers) |
+| **Subagent tasks** (`delegate_task`) | The model the user named, if any. Otherwise the `decision` delegation backend (`delegation.backend: decision`) has Jev pick the model per task | All allowed models (mixed providers) + the local model |
 
-Jev receives **the author's own A/B test results**, **Artificial Analysis (AA) benchmarks and prices** and **remaining subscription quota** for each model. Main-turn routing draws on [okjpg/jev-hermes-router](https://github.com/okjpg/jev-hermes-router) (MIT; see attribution below).
+Scores come from the author's own [A/B test](https://github.com/gary3207/00.Model_AB_Test) and Artificial Analysis (AA). Parts of main-turn routing draw on [okjpg/jev-hermes-router](https://github.com/okjpg/jev-hermes-router) (MIT; see attribution below).
 
-- **Keep the model for continuations**: Follow-up messages such as "ok" or "진행해" keep the previous model to preserve the cache.
-- **Do not downgrade risky work**: Sending, deletion, deployment, payment, and legal/financial document tasks are not downgraded; effort is at least medium.
-- **Decide by probability mass**: A downgrade requires P(that model or below) ≥ 0.60; an upgrade requires P(that model or above) ≥ 0.50.
+- **Keep the model for continuations**: Follow-up messages such as "ok" or "진행해" keep the previous model and effort to preserve the cache. They move up only when a stronger model is needed.
+- **Stronger models for risky work**: Sending, deletion, deployment, payment, contracts and other work that does harm when wrong gets a higher pass line, even if it looks easy.
 - **fail-open**: If the key is missing, Jev times out (1.5 seconds) or returns an error, or the plugin fails, the request is left unchanged and a `⚠️ 라우팅 안 됨 · <사유>` line appears above the response.
-- **Status line**: A line such as `⚙️ claude-haiku-5-5 · effort low · 90% · 이어감 · 210ms` appears above the response. Hide it with `/router quiet`.
+- **Status line**: A line such as `⚙️ gpt-6.1-terra · effort medium · 코딩 · 난이도 2 · 중요도 보통 · 이어감 · 190ms` (category, difficulty, importance, continuation) appears above the response. Hide it with `/router quiet`.
 - **Logging and reports**: The model actually used, tokens, and cache are recorded in `$HERMES_HOME/decision-router/usage.jsonl`. `/router report [24h|7d|30d|all]` estimates cost savings against the session model. Costs use AA list prices.
-- **Subagents**: The standard Hermes `delegate_task` preserves parallel execution, `output_schema`, and progress indicators. If the user specifies a model, use `decision_model` (allowed models only). If Jev scoring fails for a tracked task, it can only fall back to a still-eligible cloud candidate.
+- **Subagents**: The standard Hermes `delegate_task` preserves parallel execution, `output_schema`, and progress indicators. If the user specifies a model, use `decision_model` (allowed models only) and `decision_effort`. If Jev scoring fails for a tracked task, it can only fall back to a still-eligible cloud candidate.
 
 ### Command `/router`
 | Command | Action |
@@ -31,6 +30,60 @@ Jev receives **the author's own A/B test results**, **Artificial Analysis (AA) b
 | `/router context on\|off` | Whether to send the two preceding user messages to Jev |
 | `/router report [기간]` | Usage report |
 
+## Main-conversation model selection (0.22.0)
+
+Each turn calls the Decision API (now Jev) **once**, only to judge the work. Code (`selection.py`) picks the model and effort.
+
+| Judged by the API | Values |
+|---|---|
+| Category | coding, reasoning, summary, classification, other |
+| Difficulty | 1–5 (the A/B test's L1–L5 scale) |
+| Importance | low, normal, high (hard to undo: sending, deploying, deleting, payments, contracts) |
+| Is it a follow-up; does the user want it fast | yes/no |
+| Is a model being requested | run, delegate, only mentioned (asked only when the message contains a model name or effort) |
+
+A model and effort pair must pass these gates **in turn**; scores are never blended.
+
+1. **Usable**: on the allowlist, with at least 5% quota left (when another subscription has quota).
+2. **A/B test**: on questions of the same category up to that difficulty, at most one more wrong answer than the best pair. Right answers in the wrong format count as right. Work outside the four categories skips this gate.
+3. **AA index**: the engineering index for coding, the intelligence index otherwise, must reach the pass line. `need = difficulty + importance (0–2) − 1`, at least 4 when importance is high.
+
+   | Need | 1 | 2 | 3 | 4 | 5 | 6 |
+   |---|---|---|---|---|---|---|
+   | Share of the top index | 15% | 30% | 45% | 59% | 72.5% | 90% |
+4. **Balance**: a subscription whose weekly quota is 20 points or more behind is spared when a model of another one also passed (label: `구독 균형`).
+5. **Cheapest**: the lowest AA cost per task. If the user asked for speed, step 4 is skipped and the shortest time wins (label: `빠른 처리`).
+
+Pairs the A/B test did not measure are used only when no measured pair passes.
+
+### Naming a model and effort
+
+| Request | Result |
+|---|---|
+| "이 검토는 오퍼스 5.6 하이로 해줘" (do this with Opus 5.6 high) | The main conversation answers with that model and effort |
+| "Opus 5.6 xhigh로 위임해줘" (delegate to Opus 5.6 xhigh) | Subagent tasks of this request run on that model and effort |
+| "소넷으로 요약해줘" (use Sonnet) | Sonnet, at the cheapest effort that passes |
+| "effort xhigh로 검토해줘" (effort xhigh) | xhigh, with the model chosen by the rules |
+| "로컬로 해줘", "글리머로 해줘" (use the local model) | The local model for this turn only, or the reason why not |
+| "Opus랑 Sol 중 뭐가 나아?" (which is better?) | Only a mention: the usual rules |
+| A model or version that is not allowed | Never replaced silently: the main conversation answers with the current model and says why; a delegation is refused |
+
+Subscriptions cannot run max, so "max" runs as xhigh. Exclusions such as "any model but Opus" are not supported. "하이쿠로 고쳐줘" can be read as the poem form: write "하이쿠 모델로" or use a tag.
+
+### Using another Decision API
+
+An API that takes the same format (question types `noul`, `choice`, `score`) needs only settings. For another format, edit `decision.py`.
+
+```yaml
+plugins:
+  entries:
+    decision-router:
+      settings:
+        api_url: https://...
+        api_model: <model name>
+        api_key_env: <key name in .env>
+```
+
 <a id="메인-턴의-provider-전환-060"></a>
 ## Main-turn provider switching (0.6.0)
 
@@ -40,7 +93,7 @@ Through 0.5.0, main turns could switch models **only within the session provider
 ```
 pre_llm_call (요청을 만들기 전)
   1. 턴 루프의 프레임에서 세션 agent를 찾음
-  2. 허용 모델 전체 + 현재 모델 + 세션 원래 모델을 AA 지능 지수 순으로 정렬해 Jev에 질문
+  2. Jev에 일의 성격을 묻고, 코드가 허용 모델 중 모델과 effort를 고름
   3. 고른 모델이 다른 provider면 hermes_cli.model_switch.switch_model()로 인증·base_url·api_mode를 해석하고
      agent.switch_model()로 클라이언트를 다시 만듦 (/model 명령과 같은 경로)
 llm_request middleware
@@ -48,13 +101,14 @@ llm_request middleware
 ```
 
 ### Rules
-- **Candidates**: All models in the allowlist (`candidates.json`) + the currently running model + the model the session started with. If any candidate lacks an AA score, that turn is not routed and the status line gives the reason.
+- **Candidates**: The models on the allowlist (`candidates.json`). A model without an AA index or cost is never picked automatically but can be named directly.
 - **Quota**: When a provider has less than 5% remaining and another provider has quota available, its models are removed from the candidates. When all are low and a local model is configured and idle, main turns and delegations go to the local model (main-turn header: `잔량 부족 → 로컬`; they return to cloud models when quota recovers). If the local model is unavailable or quota is unknown, all cloud candidates are retained. Project pins, manual tags and `decision_model` take priority.
-- **Accuracy first**: The author's own [A/B test results](https://github.com/gary3207/00.Model_AB_Test) are read every 24 hours and shown to Jev first. Models without results are judged on AA scores. Jev is told to judge difficulty first: easy work goes to the cheapest model that is accurate enough (local first), hard or costly-mistake work to the most accurate one. Speed weighs least. Set `local_ab_name` to the local model's row name.
+- **Score refresh**: A/B results and AA are read again every 24 hours. On failure the last good data stays in use, and after 7 days the status line says so (`A/B 점수 N일 전`). If the A/B pages change layout and the totals no longer add up, the new scores are not accepted. Set `local_ab_name` to the local model's row name.
+- **Automatic choice for delegation**: Jev still picks the model for subagents. It sees the A/B results and AA scores and is told to send easy work to the cheapest model that is accurate enough (local first) and hard or costly-mistake work to the most accurate one.
 - **Cost baseline**: The comparison baseline for `/router report` is **the model the session started with**, even across provider switches. If the user changes the model manually with `/model`, that model becomes the new baseline and continuation detection starts over.
 - **Cache cost calculation**: Actual cost uses cache tokens reported by the provider. Cache reads cost 10% of the input price and writes 125% (based on Anthropic's 5-minute TTL and GPT-5.6+; AA does not provide cache prices, so these ratios are used). The first call on a turn that switches models separately reports the loss relative to retaining the cache on the same model as `모델 전환 N턴에서 잃은 cache`. This amount is already included in actual cost and is not added again. Switching models within the same provider (e.g., Opus→Haiku) also incurs a loss because the cache is not shared.
-- **Switch-cost gate (0.6.2)**: Even when Jev selects a weaker model (downgrade), the current model is retained and `전환비용 유지` is added to the status line if the cost of rewriting the cache on the new model (125% of input price) cannot be recovered in savings within `SWITCH_HORIZON` (5 turns). Savings = cached tokens × input price difference × 0.1 (cache read); output prices are excluded. This favors switching slightly less often. Upgrades (stronger models) are for quality and are not blocked by cost. Subagent tasks do not use the cache and are excluded. Switch costs are not sent to Jev; the plugin decides after receiving Jev's answer.
-- **Continuations**: If the previous decision is no longer a candidate (e.g., low quota), Jev's first choice is followed without the continuation rule.
+- **Switch cost (0.6.2)**: When a new topic calls for another model but the current one also passes, the current model is kept and `전환비용 유지` is added if the cost of rewriting the cache on the new model (125% of input price) cannot be recovered in savings within `SWITCH_HORIZON` (5 turns). Savings = cached tokens × input price difference × 0.1 (cache read); output prices are excluded. It does not apply to requests for speed or to a subscription being spared.
+- **Continuations**: If the previous model is no longer a candidate (e.g., low quota), a new one is picked without the continuation rule.
 - **fail-open**: If switching fails, Hermes reverts, the turn runs on the original model, and the status line shows `⚠️ 라우팅 안 됨 · provider 전환 실패(...)`.
 - **When the agent cannot be found**: Automatically falls back to the 0.5.0 method (routing within the session provider). Candidates are then limited to that provider's models.
 
@@ -66,7 +120,7 @@ llm_request middleware
 
 ## Local model delegation (subagents only)
 
-Jev selects a local model only for subagent delegation. The main conversation runs on a local model only when a project model is pinned (`local:<alias>`) or when every subscription is below 5%; Jev does not decide in either case.
+The local model is chosen automatically only for subagent delegation. The main conversation runs on it only when a project pins it (`local:<alias>`), when the user names it ("로컬로 해줘", `#glimmer`), or when every subscription is below 5%.
 
 Register a llama-server or Splash model in Hermes `model_aliases` and specify it as Decision Router's `local_alias`. Only one local model is specified; Decision Router does not start the server or switch models. The current example is Muse Glimmer 1.5 (`local-glimmer`, muse-inference on 8081). Qwen4 (Splash) and GLM-5.3-Flash in earlier records are no longer the default local route.
 
@@ -91,12 +145,12 @@ The first matching row decides where work goes.
 
 | Situation | Subagent delegation | Main conversation |
 |---|---|---|
-| Project pin, manual tag or `decision_model` | The named model | The named model (local only through a project pin) |
+| Project pin, manual tag, model named in the message, or `decision_model` | The named model | The named model |
 | `L` task with a test command | Local | Not applicable |
 | Every subscription below 5% | Local | Local (returns to cloud when quota recovers) |
-| Anything else | Jev picks among cloud models and local (`L`: cloud only) | Jev picks among cloud models |
+| Anything else | Jev picks among cloud models and local (`L`: cloud only) | Cloud model by the [rules](#main-conversation-model-selection-0220) |
 
-If the local model is busy or not responding, work goes to a cloud model, except that a delegation that names the local model is refused. Jev's selection criteria are under "Accuracy first" in [Rules](#rules).
+If the local model is busy or not responding, work goes to a cloud model, except when the user named it: a delegation is refused and the main conversation shows the reason. The criteria for delegation are under "Automatic choice for delegation" in [Rules](#rules).
 
 Escalation after local failures:
 
@@ -136,26 +190,26 @@ When migrating from 0.9.x, remove `local_models`, `local_switch`, and `local_idl
 
 ## Manual model selection tags
 
-Use `#` tags to bypass Jev's decision and work with a user-selected model. Without a tag, Jev selects as before.
+Use `#` tags to bypass Jev's decision and work with a user-selected model, optionally with `@effort` (low, medium, high, xhigh). Naming the model in a sentence works too, but tags also work while the Decision API is down.
 
 | Target | Format | Example |
 |---|---|---|
-| Main conversation (this turn) | `#이름` | `#gpt-6-sol 이 설계 검토해줘` |
-| Subagent delegation (delegate_task) | `#sub:이름` | `#sub:glimmer 테스트 작성하고 실행해줘` |
+| Main conversation (this turn) | `#이름`, `#이름@effort` | `#gpt-6-sol@high 이 설계 검토해줘` |
+| Subagent delegation (delegate_task) | `#sub:이름`, `#sub:이름@effort` | `#sub:glimmer 테스트 작성하고 실행해줘` |
 
 **Recognized names**
-- Main: Cloud model names on the allowlist. Use the final part of the model name (`gpt-6-sol`) or the full `provider/model`. If two models share a short name, that name is not used.
+- Main: Cloud model names on the allowlist, or the local name (`glimmer`). Use the final part of the model name (`gpt-6-sol`) or the full `provider/model`. If two models share a short name, that name is not used.
 - Subagent: The cloud names above, or the name with the `local-` prefix removed from `local_alias` (`local-glimmer` → `glimmer`).
 
 **Behavior**
-- Main: With a tag, this turn runs on that model without asking Jev. The label is `⚙️ <모델> · 수동 #<이름>`.
+- Main: With a tag, this turn runs on that model without asking Jev. Without an effort, the configured default applies. The label is `⚙️ <모델> · effort <값> · 수동 #<이름>`.
 - Subagent (cloud): Delegates to that model without asking Jev. The label is `router: 수동 선택 #sub:<이름>`.
 - Subagent (local): Delegates immediately if the server is idle and the input is within budget. The label is `로컬(수동 #sub:<이름>)`.
 
 **Rejections (the reason is shown to the user)**
 - A disallowed `#sub:` name: Delegation does not start.
 - If local is busy, the server is unresponsive, or the context limit is exceeded, it is rejected with `로컬 불가(사유)`. It does not switch to another model.
-- If the current local name (`#qwen4`) is used in the main conversation: A `⚠️ 라우팅 안 됨` line shows the reason and the session model runs. Use a project model pin to run the main conversation on a local model.
+- If the local model is named in the main conversation but unavailable: A `⚠️ 라우팅 안 됨` line shows the reason and the current model answers.
 
 **Rules**
 - Only known names are recognized as tags. Unknown hashtags such as `이슈 #12` are ignored. `#` inside paths or URLs is also ignored.
@@ -170,8 +224,9 @@ For further examples and checks, see [docs/MANUAL-MODEL-TAGS.en.md](docs/MANUAL-
 source/decision-router/
   plugin.yaml, __init__.py   도구 1개, hook 3개, middleware, delegation backend, /router, Skill 등록
   decision.py                     Jev HTTP 클라이언트(키는 Authorization 헤더로만 전송, 오류에 응답 본문을 남기지 않음)
-  policy.py                  Jev 질문, 메인 턴 판단 규칙, 하위 작업 선택 (네트워크·Hermes 의존 없음)
-  router.py                  허용 목록 검증·저장, AA 이름 매핑·강도 순 정렬·가격, Jev 선택지, 위젯 렌더링
+  policy.py                  Jev 질문과 답 해석, 전환 비용, 하위 작업 선택 (네트워크·Hermes 의존 없음)
+  selection.py               A/B 문서 읽기, 통과 기준, 최저가·최단 시간 선택, 구독 균형
+  router.py                  허용 목록 검증·저장, AA 이름 매핑·가격, 모델 이름·태그 찾기, 위임 선택지, 위젯 렌더링
   report.py                  usage.jsonl 리포트 (단독 실행 가능: python3 report.py --window 7d)
   widget.html                허용 모델 체크 화면 템플릿
   projects-widget.html       라우팅 제외 프로젝트 선택 화면
@@ -192,7 +247,7 @@ API keys, Hermes configuration, conversation databases, the allowlist (`candidat
 - Log in to the model providers you intend to use in Hermes (`hermes model` or `hermes auth`). Allowed models can be selected **only from providers authenticated in this step**.
 - Put the keys in `$HERMES_HOME/.env`. Enter them directly in an editor; do not paste them into chat.
   - `TYPESAFE_API_KEY=...`: Jev key (console.typesafe.ai/keys). Without it, routing is skipped and the original model runs. To use OpenRouter, run `hermes config set plugins.entries.decision-router.settings.route openrouter` and use `OPENROUTER_API_KEY`.
-  - `AA_API_KEY=...`: Free Artificial Analysis key. **Required for main-turn routing** because models must be sorted from weakest to strongest by AA score. Subtasks can operate on quota information alone without the key.
+  - `AA_API_KEY=...`: Free Artificial Analysis key. **Required for main-turn routing**, which needs the AA index and cost. Subtasks can operate on quota information alone without the key.
 
 ### 2. Install and enable the plugin
 ```text
@@ -210,7 +265,7 @@ Open a **new session** and ask `decision-model-router 설정해줘`.
 - On saving, the selection is validated against the models authenticated in this environment. It is stored in `$HERMES_HOME/decision-router/candidates.json` separately for each profile.
 - The selection screen can be reopened after saving. Ask `라우터 허용 모델 다시 고르기` in chat or use `/router model`.
 - To exclude specific projects, ask `라우팅 제외 프로젝트 선택해줘` in chat, check the projects, and save. Registered projects are selected per profile; excluded projects retain the existing model for main conversations and use the default delegation path for subagents. If project identification fails, Jev routing is skipped for that call for safety.
-- To pin a specific project to one model, ask `라우터 프로젝트 모델 고정해줘` in chat, select a model per project, and save. Main conversations and subagents in pinned projects run only on that model (Jev, `#이름`/`#sub:` tags, quota, and local model are ignored; no subagent fallback path). Available models are all registered local models (`model_aliases`) and Jev's allowed models. Pinning a local model also switches the main conversation to that local endpoint; if the local server is busy or the context limit is exceeded, subagents are rejected rather than moved to another model. A project can be either excluded or pinned, not both; the later save wins. Main-conversation pinning requires main routing enabled (`/router on`); subagent pinning requires `delegation.backend: decision`.
+- To pin a specific project to one model, ask `라우터 프로젝트 모델 고정해줘` in chat, select a model and optionally an effort per project, and save. Main conversations and subagents in pinned projects run only on that model (Jev, `#이름`/`#sub:` tags, quota, and local model are ignored; no subagent fallback path). Available models are all registered local models (`model_aliases`) and Jev's allowed models. Pinning a local model also switches the main conversation to that local endpoint; if the local server is busy or the context limit is exceeded, subagents are rejected rather than moved to another model. A project can be either excluded or pinned, not both; the later save wins. Main-conversation pinning requires main routing enabled (`/router on`); subagent pinning requires `delegation.backend: decision`.
 
 ### 4. Enable
 ```text
@@ -238,16 +293,12 @@ hermes cron create "0 21 * * *" --name router-report --no-agent --script router_
 The report is output even on days without routing records, so no output may indicate that cron has stopped.
 
 ## Information sent to Jev
-- **Options**: Each allowed model is one option, with a one-line description like this:
+- **Options (subtasks only)**: Each allowed model is one option, with a one-line description like this:
   ```
   anthropic/claude-opus-5-5: AA[Claude Opus 5.5] effort low/medium/high/xhigh별 종합 -/51.2/-/-, 엔지니어링 -/53.7/-/- | $4/$20/Mtok | 잔량 Current session 32% 남음
   ```
-  For main turns, options are listed from weakest to strongest. A `-` means AA has no score for that effort. Jev compares benchmarks suited to the task (such as coding and engineering for fixes, or automation for tool workflows), not just the overall score.
-- **Main turn**: Sends the user message (up to 2000 characters) and the two preceding user messages (can be disabled with `/router context off`). Assistant responses, tool results, and file contents are not sent. There are four questions:
-  - Model selection (choice)
-  - Effort score (score)
-  - Whether this is a continuation (noul)
-  - Whether this is risky work (noul)
+  A `-` means AA has no score for that effort. Jev compares benchmarks suited to the task (such as coding and engineering for fixes, or automation for tool workflows), not just the overall score.
+- **Main turn**: Sends the user message (up to 2000 characters) and the two preceding user messages (can be disabled with `/router context off`). Assistant responses, tool results, file contents and model scores are not sent. The questions are category (choice), difficulty and importance (score), continuation and urgency (noul), plus whether a model is being requested (choice) when the message contains a model name or effort.
 - **Subtasks**: Sends `goal` (up to 2000 characters) and `context` (up to 1000 characters, not sent when context is off). The two questions are model selection and effort.
 - **AA benchmarks and quota**: Read only from cache to avoid delays.
   - AA benchmarks are cached for 24 hours and quota (`hermes usage --json`) for 5 minutes.
@@ -278,7 +329,7 @@ If `provider`, `model`, and `api_mode` in the output differ from their initial v
 - **Changing models rebuilds the prompt cache.** The rule retaining the model for continuations is intended to reduce this cost. Reports include this loss in costs.
 - **Main-turn model switching does not check context limits.** After a switch, Jev rebinds the per-image token estimate to the new model, but this does not guarantee that the request fits. The fix wraps a private Hermes hook at runtime and is skipped when that function is absent. It does not edit Hermes source files, but it fails the catalog’s `no core override` check in `hermes plugins validate`.
 - **Session history and the actual model may differ.** Hermes session history retains the session model. Check `usage.jsonl` and the status line for the model actually used.
-- **Main turns are not routed without AA scores.** If any main-turn candidate (including the session model) lacks an AA score, routing is skipped and the status line gives the reason.
+- **Models without AA scores are never picked automatically.** If no allowed model has one, main turns are not routed and the status line gives the reason.
 - **Private Hermes functions are used.** These are `list_authenticated_providers` (model listing and save-time validation), `_get_anthropic_max_output`, `_is_pre_thinking_haiku` (Anthropic request adjustment), and `hermes_cli.model_switch.switch_model` and `agent.switch_model` (provider switching). Validation emits warnings, and Hermes updates may break them. If broken, the two Anthropic functions are replaced with safe defaults.
 - **Subagents cannot ask the user questions.** The backend description instructs them to include the `NEEDS_INPUT:` rule in context. If the result starts with `NEEDS_INPUT`, the parent session asks the user and runs it again.
 - **AA data must be attributed.** AA data belongs to Artificial Analysis and must be attributed when published externally.
@@ -287,6 +338,7 @@ If `provider`, `model`, and `api_mode` in the output differ from their initial v
 ## Changelog
 | Version | Changes |
 |---|---|
+| 0.22.0 | New main-conversation selection: Jev only judges category, difficulty and importance; code then applies the A/B test, the AA index and the lowest cost. Adds requests for speed, naming a model and effort in a sentence (main and delegation), `#tag@effort`, `decision_effort`, subscription balancing, effort in project pins and naming the local model on main turns. Reads the A/B repository's new per-question pages. Pins Jev to 1.16 and adds settings for another API. Automatic choice for delegation is unchanged |
 | 0.21.0 | Renamed from Jev Router to Decision Router (no behaviour change): repository `00.Decision_Router`, plugin and data directory `decision-router`, delegation backend `decision`, command `/router` (`/jev` still works), tool `decision_router_models`, task parameters `decision_model`, `decision_tier`, `decision_retry_of`, and `Route-ID`. The external API keeps its name, Jev, and usage-log field names are unchanged |
 | 0.20.2 | Lower the low-quota threshold from below 10% to below 5% (both provider exclusion and the switch to local). |
 | 0.20.1 | Lower the low-quota threshold from below 20% to below 10% (both provider exclusion and the switch to local). |

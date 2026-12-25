@@ -1,4 +1,4 @@
-"""Jev (TypeSafe System One) HTTP transport: direct or via OpenRouter. Stdlib only, no Hermes imports.
+"""Decision API HTTP transport: Jev (TypeSafe System One), direct or via OpenRouter, or any API of the same shape. Stdlib only, no Hermes imports.
 
 Adapted from okjpg/jev-hermes-router jev.py (MIT, Copyright (c) 2026 Bruno Okamoto).
 ``fetch`` is injectable so tests run offline. Errors never carry the response body or the key, only a stage code.
@@ -13,11 +13,10 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 USER_AGENT = "decision-router/0.5 (+hermes plugin)"
-MODEL = "jev-latest"
 QUESTION_TYPES = {"noul", "choice", "score"}
-ROUTES = {
-    "typesafe": "https://api.typesafe.ai/v1/systemone",
-    "openrouter": "https://openrouter.ai/api/alpha/decisions",
+ROUTES = {  # (url, model). Pinned version: jev-1.14 misread "use model X" requests that 1.16 gets right
+    "typesafe": ("https://api.typesafe.ai/v1/systemone", "jev-1.16.0"),
+    "openrouter": ("https://openrouter.ai/api/v1/decisions", "typesafe/jev-1.16"),
 }
 KEY_ENV = {"typesafe": "TYPESAFE_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
 
@@ -71,18 +70,19 @@ def _validate_answers(answers: Any, questions: dict) -> None:
 
 
 def ask(state: Any, questions: dict, *, key: str, route: str = "typesafe", timeout: float = 1.5,
-        fetch: Callable[..., tuple[int, bytes]] = _default_fetch, model: str = MODEL) -> DecisionResult:
+        fetch: Callable[..., tuple[int, bytes]] = _default_fetch, url: str = "", model: str = "") -> DecisionResult:
     """One call, several independent questions about the same ``state``. No retry: the timeout is the budget."""
     _validate_questions(questions)
     if route not in ROUTES:
         raise DecisionError("unknown_route")
     if not key:
         raise DecisionError("missing_key")
+    url, model = url or ROUTES[route][0], model or ROUTES[route][1]
     body = json.dumps({"state": state, "model": model, "questions": questions}).encode()
     headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": USER_AGENT}
     t0 = time.perf_counter()
     try:
-        status, raw = fetch(ROUTES[route], body, headers, timeout)
+        status, raw = fetch(url, body, headers, timeout)
     except (urllib.error.URLError, TimeoutError, OSError):
         raise DecisionError("timeout_or_transport") from None
     ms = round((time.perf_counter() - t0) * 1000)

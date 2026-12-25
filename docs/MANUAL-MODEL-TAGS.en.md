@@ -1,9 +1,9 @@
-# Manual Model Tag Guide (decision-router 0.15.0)
+# Manual Model Tag Guide (decision-router 0.22.0)
 
 > 한국어: [MANUAL-MODEL-TAGS.md](MANUAL-MODEL-TAGS.md)
 
 Use a `#` tag when you want to choose the model yourself instead of letting Jev choose.
-Without a tag, Jev chooses as usual.
+Add `@effort` (low, medium, high, xhigh) after the name if you want. A sentence such as "Opus 5.6 xhigh로 해줘" works too ([README](../README.en.md#naming-a-model-and-effort)); tags also work while the Decision API is down.
 
 ## 1. Examples
 
@@ -11,17 +11,17 @@ Without a tag, Jev chooses as usual.
 
 ```
 #gpt-6-sol 이 아키텍처의 약점을 찾아줘
-#claude-opus-5-5 이 버그 원인을 같이 봐줘
+#claude-opus-5-5@xhigh 이 버그 원인을 같이 봐줘
 ```
 
-- Use the name of a cloud model in the allowed list.
-- It applies only to this turn. Jev decides again on the next turn.
+- Use the name of a cloud model in the allowed list, or the local name (`#glimmer`). Without an effort, the configured default applies.
+- It applies only to this turn. If the next message is a follow-up, the same cloud model is kept; a new topic is routed again.
 
 ### Subagent delegation (delegate_task)
 
 ```
 #sub:glimmer slugify 함수와 테스트를 작성하고 실행해줘
-#sub:claude-haiku-5-5 문서 오타 점검
+#sub:claude-haiku-5-5@high 문서 오타 점검
 ```
 
 - The tag is recognized anywhere in the delegated task's goal or context.
@@ -32,11 +32,11 @@ Without a tag, Jev chooses as usual.
 
 | Scope | Recognized names |
 |---|---|
-| Main `#name` | A cloud model in the allowed list: the model-name suffix (`gpt-6-sol`) or the full `provider/model` |
+| Main `#name` | A cloud model in the allowed list, or `local_alias` without its `local-` prefix: the model-name suffix (`gpt-6-sol`) or the full `provider/model` |
 | Sub `#sub:name` | The cloud names above, or `local_alias` without its `local-` prefix (`local-glimmer` → `glimmer`) |
 
 - If two models share a short name, that short name is not recognized. Use the full `provider/model` instead.
-- Using `#glimmer` in the main conversation refuses the local choice and answers with the session model. The old `#flash` and `#glm53` are ignored like ordinary hashtags.
+- The old `#flash` and `#glm53` are ignored like ordinary hashtags.
 
 ## 3. What happens
 
@@ -44,6 +44,7 @@ Without a tag, Jev chooses as usual.
 |---|---|---|
 | Main `#gpt-6-sol` | This turn runs on GPT-6 Sol; Jev is not called | `⚙️ gpt-6-sol · … · 수동 #gpt-6-sol` |
 | Sub `#sub:claude-haiku-5-5` | Delegated to that cloud model; Jev is not called | `router: 수동 선택 #sub:claude-haiku-5-5` |
+| Main `#glimmer`, local server idle | This turn runs on the local model | `⚙️ Muse-Glimmer-1.5 · … · 수동 #glimmer` |
 | Sub `#sub:glimmer`, local server idle and within the input budget | Delegated to Glimmer; Jev is not called | `로컬(수동 #sub:glimmer)` |
 
 ## 4. Refusals
@@ -57,8 +58,8 @@ A refused delegation does not start, and the parent agent receives the reason. T
 | `#sub:glimmer: 로컬 불가(미디어 작업 중)` | A media job holds the local lock | Retry after the media job finishes |
 | `#sub:glimmer: 로컬 불가(문맥 한도 초과: …)` | `goal` and `context` exceed the local server's input budget | Shorten the input, or remove the tag to delegate to a cloud model |
 | `#sub:glimmer: 로컬 불가(서버 응답 없음)` or `로컬 불가(토큰 수 확인 실패)` | The server, `/slots` (`/status` for Splash), or `/tokenize` is unavailable | Check the server, or remove the tag |
-| Main `⚠️ 라우팅 안 됨 · 메인 대화는 로컬 모델 태그(#이름)를 지원하지 않습니다` | A local name was used in the main conversation | Use a cloud name, or send without a tag |
-| Main `… 이 세션에서 쓸 수 없습니다` | That model is unavailable through the current session's provider | Use it in another session, or check the allowed list |
+| Main `⚠️ 라우팅 안 됨 · 수동 #glimmer: 로컬 불가(…)` | The local server is busy or not responding | The current model answers; retry later |
+| Main `… 전환할 수 없습니다(세션 에이전트 없음)` | The session cannot be moved to that model | Use it in another session |
 
 ## 5. Rule summary
 
@@ -83,6 +84,6 @@ After changing the plugin, restart the process serving that conversation. On the
 
 ## 7. Known limits
 
-- Jev's main-conversation routing does not support local tags. Use a project model pin to run main conversations locally.
+- Naming the local model in the main conversation applies to one turn. To keep using it, pin the project to it.
 - A Glimmer slot with a 1,000,192-token context leaves 992,000 input tokens (1,000,192 − 8,192). Only the initial `goal` and `context` are checked. Files read or tool results produced during the run are not guaranteed to fit.
 - Manual choices are logged as `manual`, but reports do not count them separately from other delegations.

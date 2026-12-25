@@ -133,42 +133,23 @@ def effort_text(model: str, aa: dict, extra: dict) -> str:
     return "effort " + "/".join(TABLE_EFFORTS) + "별 " + ", ".join(parts)
 
 
-def parse_ab(text: str) -> list:
-    """Rows of the '### 영역별 점수' table in the A/B README: {name, effort, coding, reasoning, total}."""
-    lines = (text or "").splitlines()
-    start = next((i for i, l in enumerate(lines) if l.strip() == "### 영역별 점수"), None)
-    if start is None:
-        raise ValueError("no '### 영역별 점수' table")
-    header = next((i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("| 순위 |")), None)
-    if header is None:
-        raise ValueError("no '### 영역별 점수' table")
-    rows = []
-    for line in lines[header + 1:]:
-        if not line.strip().startswith("|"):
-            break
-        cells = [c.strip().replace("*", "") for c in line.strip().strip("|").split("|")]
-        if len(cells) < 8 or not re.fullmatch(r"\d+/\d+", cells[7] or ""):
-            continue
-        rows.append({"name": cells[1], "effort": cells[2], "coding": cells[3], "reasoning": cells[4], "total": cells[7]})
-    if not rows:
-        raise ValueError("no '### 영역별 점수' rows")
-    return rows
+def ab_rows(model: str, rows, name: str = "") -> list:
+    """The A/B rows of a model (one per effort), or of the exact row name when given."""
+    if name:
+        return [r for r in rows or [] if r["name"] == name]
+    return [r for r in rows or [] if aa_slug(r["name"].lower().replace(" ", "-"), "max") == aa_slug(model, "max")]
 
 
 def ab_text(model: str, rows, name: str = "") -> str:
-    """'실측 정답률(우선) ...' from A/B rows for model (or exact row name), efforts low/medium/high/xhigh first."""
-    if name:
-        matched = [r for r in rows or [] if r.get("name") == name]
-    else:
-        target = aa_slug(model, "max")
-        matched = [r for r in rows or []
-                   if aa_slug(re.sub(r" \([^)]*\)$", "", r.get("name") or "").lower().replace(" ", "-"), "max") == target]
-    if not matched:
-        return ""
+    """'실측 정답률(우선) ...' from the A/B rows, efforts low/medium/high/xhigh first."""
     order = {e: i for i, e in enumerate(TABLE_EFFORTS)}
-    matched = sorted(matched, key=lambda r: order.get(r.get("effort"), len(order)))
-    return "실측 정답률(우선) " + "; ".join(
-        f"{r['effort']} {r['total']}(코딩 {r['coding']}, 추론 {r['reasoning']})" for r in matched)
+    parts = []
+    for r in sorted(ab_rows(model, rows, name), key=lambda r: order.get(r["effort"], len(order))):
+        got = {c: [sum(x) for x in zip(*levels)] for c, levels in r["levels"].items()}
+        ok, asked = map(sum, zip(*got.values()))
+        parts.append(f"{r['effort']} {ok}/{asked}(코딩 {got['coding'][0]}/{got['coding'][1]}, "
+                     f"추론 {got['reasoning'][0]}/{got['reasoning'][1]})")
+    return "실측 정답률(우선) " + "; ".join(parts) if parts else ""
 
 
 def options(candidates: list, aa: dict, usage: dict, effort: str, extra: dict = None, ab=()) -> dict:
@@ -209,22 +190,6 @@ def all_low(providers, usage: dict) -> bool:
     return bool(providers) and all((r := remaining((usage or {}).get(p))) is not None and r < LOW_QUOTA for p in providers)
 
 
-def strength(c: dict, aa: dict, effort: str):
-    """AA intelligence index at this effort (base slug as fallback); None when AA has no score."""
-    for slug in (aa_slug(c["model"], effort), aa_slug(c["model"], "max")):
-        v = ((aa.get(slug) or {}).get("evaluations") or {}).get("artificial_analysis_intelligence_index")
-        if v is not None:
-            return v
-    return None
-
-
-def ladder(candidates: list, aa: dict, effort: str) -> tuple:
-    """(candidates ordered weakest -> strongest, models without an AA score). Main-turn hysteresis needs an order."""
-    scored = [(strength(c, aa, effort), c) for c in candidates]
-    missing = [key(c) for s, c in scored if s is None]
-    return [c for s, c in sorted((x for x in scored if x[0] is not None), key=lambda x: x[0])], missing
-
-
 def price(model: str, aa: dict, effort: str):
     """AA list price (input, output) US$/Mtok, or None."""
     for slug in (aa_slug(model, effort), aa_slug(model, "max")):
@@ -234,14 +199,46 @@ def price(model: str, aa: dict, effort: str):
     return None
 
 
-# Manual model tags: "#name" in a user message (main turn), "#sub:name" in a delegated task. A tag is only honoured
-# when the name is known (allowed model short name or local alias tag), so ordinary #hashtags are ignored.
-TAG_RE = re.compile(r"(?<![\w/&])#(sub:)?([A-Za-z0-9][\w.\-]*)")
+# Manual model tags: "#name" in a user message (main turn), "#sub:name" in a delegated task, each with an optional
+# "@effort". A tag is only honoured when the name is known, so ordinary #hashtags are ignored.
+TAG_RE = re.compile(r"(?<![\w/&])#(sub:)?([A-Za-z0-9][\w.\-]*)(?:@(low|medium|high|xhigh)\b)?")
 
 
 def find_tags(text: str) -> list:
-    """[(scope 'main' | 'sub', name)] for every tag in text, in order."""
-    return [("sub" if m.group(1) else "main", m.group(2)) for m in TAG_RE.finditer(text or "")]
+    """[(scope 'main' | 'sub', name, effort or "")] for every tag in text, in order."""
+    return [("sub" if m.group(1) else "main", m.group(2), m.group(3) or "") for m in TAG_RE.finditer(text or "")]
+
+
+# Model names written in a sentence. Families the user may not have allowed are listed too, so that asking for one is
+# refused instead of silently served by another model.
+FAMILIES = {"opus": "opus|오퍼스|오푸스", "sonnet": "sonnet|소넷|소네트", "haiku": "haiku|하이쿠",
+            "sol": r"(?<![a-z])sol(?![a-z])|(?<![가-힣])솔(?=\s*\d)", "terra": "terra(?!form)|테라(?!바이트|폼)",
+            "astra": "astra|아스트라", "luna": "(?<![a-z])luna(?![a-z])|(?<![가-힣])루나", "glimmer": "glimmer|글리머",
+            "local": r"로컬\s*모델|로컬로|local model"}
+EFFORT_WORDS = {"xhigh": r"x[- ]?high|엑스\s*하이", "high": r"(?<!x)(?<!x[- ])high|(?<!엑스)(?<!엑스 )하이(?!쿠)",
+                "medium": "medium|미디엄", "low": r"(?<![a-z])low(?![a-z])|로우", "max": r"(?<![a-z])max(?![a-z])|맥스"}
+_VERSION = r"\d+[.\-]\d+"
+_ANY_MODEL = "|".join(FAMILIES.values())
+
+
+def find_named(text: str, keys, local_alias: str = "") -> dict:
+    """{"models": {label: provider/model | "local" | None}, "effort": effort or ""} written in the text; None = a model
+    (or version) that is not allowed. Whether the user asks for it or only mentions it is for the Decision API."""
+    text, models = (text or "").lower(), {}
+    for family, pattern in FAMILIES.items():
+        m = re.search(rf"(?:gpt[-\s]?({_VERSION})[-\s]*)?(?:{pattern})(?:[-\s]*({_VERSION}))?", text)
+        if not m:
+            continue
+        version = (m.group(1) or m.group(2) or "").replace("-", ".")
+        if family == "local" or family in local_alias:
+            models[family] = "local" if local_alias else None
+            continue
+        found = [k for k in keys if family in re.split(r"[-./]", k.split("/", 1)[-1])
+                 and (not version or ".".join(re.findall(r"\d+", k.split("/", 1)[-1])) == version)]
+        models[f"{family} {version}".strip()] = found[0] if len(found) == 1 else None
+    effort = next((e for e, w in EFFORT_WORDS.items() if re.search(
+        rf"(?:{_ANY_MODEL})[\s\d.\-]*(?:{w})|(?:effort|에포트|추론\s*강도)\s*(?:{w})|(?:{w})\s*(?:effort|에포트|추론\s*강도)", text)), "")
+    return {"models": models, "effort": "xhigh" if effort == "max" else effort}  # subscriptions cannot run max
 
 
 def tag_index(keys) -> dict:

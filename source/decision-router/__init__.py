@@ -1,12 +1,13 @@
-"""decision-router: TypeSafe Jev picks the model for every main-session turn and every subagent task, from the models
-the user allowed, using Artificial Analysis benchmarks and live subscription quota.
+"""decision-router: picks the model and effort for every main-session turn and every subagent task, from the models the
+user allowed.
 
-  main turn   pre_llm_call asks Jev once per turn (HTTP) over every allowed provider and moves the live agent to the
-              chosen provider like /model; llm_request middleware applies model/effort (and asks Jev itself, within
-              the session provider, when the agent cannot be found); post_api_request logs what ran;
+  main turn   pre_llm_call asks the Decision API (Jev) once per turn what kind of work it is and how hard and important;
+              selection.py picks model and effort from the A/B test, AA scores, cost and quota, and the live agent is
+              moved to the chosen provider like /model. llm_request middleware applies model/effort (and decides itself,
+              within the session provider, when the agent cannot be found); post_api_request logs what ran;
               transform_llm_output adds a one-line header. Fails open: any error leaves the turn unchanged.
-  subagents   delegation backend "decision" (delegation.backend: decision): delegate_task asks Jev per task and runs the
-              child on the chosen provider/model/effort. Jev failure -> the default delegation route.
+  subagents   delegation backend "decision" (delegation.backend: decision): a model named by the user is used as is,
+              else the Decision API picks per task. API failure -> the default delegation route.
   /router        status, setup, model (re-pick allowed models and the local model), doctor, on/off, quiet, context, report.
 """
 from __future__ import annotations
@@ -33,10 +34,12 @@ from . import decision as api
 from . import policy as pol
 from . import report as rep
 from . import router
+from . import selection as sel
 
 logger = logging.getLogger("decision-router")
 AA_URL = "https://artificialanalysis.ai/api/v2/language/models/free?page={}"
-AB_URL = "https://raw.githubusercontent.com/gary3207/00.Model_AB_Test/main/README.md"
+AB_URL = "https://raw.githubusercontent.com/gary3207/00.Model_AB_Test/main/docs/{}.md"
+STALE_DAYS = 7  # scores older than this are flagged in the header
 AA_TTL, USAGE_TTL = 24 * 3600, 300  # AA free tier: 1000 req/day, asks callers to cache
 TURN_TIMEOUT, TASK_TIMEOUT = 1.5, 3.0
 _ctx = None
@@ -100,7 +103,7 @@ def _widget_path(name: str, session_id: str = "") -> Path:
 
 
 def _project_route(session_id: str = ""):
-    """None = Jev routes; EXCLUDED = skip Jev; else the project's pinned 'provider/model'."""
+    """None = Jev routes; EXCLUDED = skip Jev; else the project's pinned 'provider/model', maybe with '@effort'."""
     excluded = _read_json(_home() / "excluded-projects.json") or []
     pins = _read_json(_home() / "pinned-projects.json") or {}
     if not excluded and not pins:
@@ -151,7 +154,18 @@ def _env(name: str):
 def _decision_key() -> tuple:
     """(route, key). Never logged or returned to the model."""
     route = str(_cfg("route", "typesafe"))
-    return route, (_env(api.KEY_ENV.get(route, "TYPESAFE_API_KEY")) or "").strip()
+    return route, (_env(_key_env(route)) or "").strip()
+
+
+def _key_env(route: str) -> str:
+    return str(_cfg("api_key_env", "") or api.KEY_ENV.get(route, "TYPESAFE_API_KEY"))
+
+
+def _ask(state: dict, questions: dict, timeout: float):
+    """One Decision API call. Settings api_url, api_model and api_key_env point it at another API of the same shape."""
+    route, key = _decision_key()
+    return api.ask(state, questions, key=key, route=route, timeout=timeout,
+                   url=str(_cfg("api_url", "") or ""), model=str(_cfg("api_model", "") or ""))
 
 
 # ── cached facts: AA benchmarks (24h) and subscription quota (5 min) ──────────
@@ -183,7 +197,7 @@ def _cached(name: str, ttl: int, fetch, block: bool = True):
                 try:
                     _write_json(path, fetch())
                 except Exception as exc:
-                    logger.debug("decision-router: background refresh of %s failed: %s", name, exc)
+                    logger.warning("decision-router: refresh of %s failed, older data stays in use: %s", name, exc)
                 finally:
                     _refreshing.discard(name)
             threading.Thread(target=run, daemon=True).start()
@@ -234,12 +248,21 @@ def _aa(block: bool = True) -> dict:
 
 
 def _fetch_ab() -> list:
-    with urllib.request.urlopen(AB_URL, timeout=10) as r:
-        return router.parse_ab(r.read().decode("utf-8"))
+    def page(name):
+        with urllib.request.urlopen(AB_URL.format(name), timeout=10) as r:
+            return r.read().decode("utf-8")
+    return sel.parse_ab(page("overall"), page("questions"), page("failures"))
 
 
 def _ab(block: bool = True) -> list:
-    return _cached("ab-cache.json", AA_TTL, _fetch_ab, block) or []
+    return _cached("ab-scores.json", AA_TTL, _fetch_ab, block) or []
+
+
+def _stale_tags() -> list:
+    """Refreshes fall back to the last good copy; say so once it is old."""
+    ages = {label: (time.time() - p.stat().st_mtime) / 86400 for label, name in (("A/B", "ab-scores.json"), ("AA", "aa-cache.json"))
+            if (p := _home() / name).is_file()}
+    return [f"{label} 점수 {days:.0f}일 전" for label, days in ages.items() if days > STALE_DAYS]
 
 
 def _extra() -> dict:
@@ -333,15 +356,12 @@ def on_pre_llm_call(**kw):
 
 
 def _manual_main(text: str):
-    """Resolve a known '#name' tag, or mark the local tag as unsupported on the main turn."""
+    """(provider/model or "local", effort or "", tag name) of the first known '#name' or '#name@effort' tag, or None."""
     cloud = router.tag_index([router.key(c) for c in router.load(_config_path())])
     local = _local_alias().removeprefix("local-")
-    for scope, name in router.find_tags(text):
-        if scope == "main":
-            if name == local:
-                return f"local:{name}"
-            if name in cloud:
-                return cloud[name]
+    for scope, name, effort in router.find_tags(text):
+        if scope == "main" and (name in cloud or name == local):
+            return ("local" if name == local else cloud[name]), effort, name
     return None
 
 
@@ -400,8 +420,8 @@ def _guarded_decide(data: dict, session_id: str, agent=None, provider: str = "",
 
 
 def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) -> None:
-    """Ask Jev and store data["decision"]. With a live agent the ladder spans every allowed provider and the agent is
-    moved to the chosen one; without it only the session provider's models are offered."""
+    """Judge the turn and store data["decision"]. With a live agent every allowed provider is a candidate and the agent
+    is moved to the chosen one; without it only the session provider's models are."""
     if agent is not None:
         provider, model = str(agent.provider or ""), str(agent.model or "")
     live = f"{provider}/{model}"
@@ -410,123 +430,142 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
         data["skip"] = "세션 모델 알 수 없음"
         return
     s = _session.setdefault(session_id, {"recent": [], "current": None})
+    assigned = s.pop("assigned", None)  # the model named for delegated work: kept only while the request continues
     if s.get("agent_key") != live:  # first turn, or the user changed the model by hand: this is the new baseline
-        s.update(base=live, current=None, agent_key=live)
+        s.update(base=live, current=None, effort=None, agent_key=live)
     data["session_model"] = s["base"].split("/", 1)[1]
     data["from_key"] = s["current"] or live  # the model that ran last turn: what this turn switches from
-    effort_cfg = _effort()
+    default_effort = _effort() if _effort() in pol.EFFORTS else "medium"
     aa = _aa(block=False)
-    pin = data.get("pin")
-    if pin and pin.startswith("local:"):  # local pin: move the agent onto the alias' own endpoint first
-        a = _local_aliases().get(pin[6:])
-        if not a or agent is None:
-            data["error"] = f"프로젝트 고정 로컬 모델 {pin[6:]}" + (" 설정이 없습니다" if not a else "로 전환할 수 없습니다(세션 에이전트 없음)")
-            return
-        if (agent.model, (agent.base_url or "").rstrip("/")) != (a["model"], str(a["base_url"]).rstrip("/")):
-            try:
-                _switch_provider(agent, "", pin[6:])
-            except Exception as exc:
-                data["error"] = f"프로젝트 고정 로컬 모델 전환 실패({pin[6:]}): {str(exc)[:80]}"
+
+    def commit(key, effort, tags, r=None, **kw):
+        _commit_turn(data, s, agent, live, pol.Decision(key, effort, tags, ms=r.ms if r else 0, **kw), r, aa)
+
+    def fixed(key, effort, tag):
+        """A model set by the project or the user: used as is, or the turn says why it could not be."""
+        if key.startswith("local"):
+            error = _move_to_local(data, agent, key.partition(":")[2])
+            if error:
+                data["error"] = f"{tag}: {error}"
                 return
-        provider = data["provider"] = str(agent.provider or "")
-        pin = f"{provider}/{agent.model}"
-    if pin:  # project pin: only this model runs, Jev is not asked (tags and quota do not apply)
-        if agent is None and pin.split("/", 1)[0] != provider:
-            data["error"] = f"프로젝트 고정 모델 {pin.split('/', 1)[1]}로 전환할 수 없습니다(세션 에이전트 없음)"
+            key = f"{agent.provider}/{agent.model}"
+        elif agent is None and key.split("/", 1)[0] != provider:
+            data["error"] = f"{tag}: {key.split('/', 1)[1]}로 전환할 수 없습니다(세션 에이전트 없음)"
             return
-        d = pol.Decision(ladder=[pin], tier=0, effort=effort_cfg if effort_cfg in pol.EFFORTS else "medium",
-                         asked=0, probs=[1.0], cont=0.0, stakes=0.0, tags=["프로젝트 고정"])
-        _commit_turn(data, s, agent, provider, live, d, None, aa, effort_cfg)
+        commit(key, effort or default_effort, [tag])
+
+    if data.get("pin"):  # only this model runs: tags, quota and the Decision API do not apply
+        key, _, effort = data["pin"].partition("@")
+        return fixed(key, effort, "프로젝트 고정")
+    if data.get("manual"):  # the user's tag decides: the Decision API is not asked
+        key, effort, name = data["manual"]
+        return fixed(key, effort, f"수동 #{name}")
+    allowed = router.load(_config_path())
+    providers = {c["provider"] for c in allowed}
+    usage = _usage(providers, block=False)
+    if agent is not None and _local_route() and router.all_low(providers, usage) and not _move_to_local(data, agent):
+        return commit(f"{agent.provider}/{agent.model}", default_effort, ["잔량 부족 → 로컬"])
+    cands = [c for c in allowed if agent is not None or c["provider"] == provider]
+    ab = _ab(block=False)
+    if not sel.facts(cands, aa, ab, "other", 1):
+        data["skip"] = "허용 모델 없음" if not cands else "허용 모델의 AA 점수 없음"
         return
-    local = _local_route()
-    if local and not data.get("manual") and agent is not None and _switch_to_local_on_low_quota(data, agent, local):
-        provider = data["provider"] = str(agent.provider or "")
-        d = pol.Decision(ladder=[f"{provider}/{agent.model}"], tier=0,
-                         effort=effort_cfg if effort_cfg in pol.EFFORTS else "medium",
-                         asked=0, probs=[1.0], cont=0.0, stakes=0.0, tags=["잔량 부족 → 로컬"])
-        _commit_turn(data, s, agent, provider, live, d, None, aa, effort_cfg)
-        s["quota_local"] = f"{agent.provider}/{agent.model}"
+
+    named = router.find_named(data["state"]["prompt"], [router.key(c) for c in allowed], _local_alias())
+    try:
+        r = _ask(data["state"], pol.turn_questions(named), float(_cfg("timeout_s", TURN_TIMEOUT)))
+    except api.DecisionError as exc:
+        data["error"] = exc.reason()
         return
-    cands = {router.key(c): c for c in router.load(_config_path())}
-    for k in (live, s["base"]):  # the live and the session's own model are always allowed
-        if k == s.get("quota_local") and k != s["base"]:
-            continue  # quota recovered: the local model must not keep the turn
-        cands.setdefault(k, dict(zip(("provider", "model"), k.split("/", 1))))
-    if agent is None:  # no agent to move: only the request's model can change
-        cands = {k: c for k, c in cands.items() if c["provider"] == provider}
-    if len(cands) < 2:
-        data["skip"] = f"{provider} 허용 모델 1개 이하"
-        return
-    ladder, missing = router.ladder(list(cands.values()), aa, effort_cfg)
-    if missing:
-        data["skip"] = "AA 점수 없음: " + ", ".join(m.split("/", 1)[-1] for m in missing)
-        return
-    usage = _usage({c["provider"] for c in ladder}, block=False)
-    kept = router.drop_low_quota({router.key(c): c for c in ladder}, usage)
-    ladder = [c for c in ladder if router.key(c) in kept]
-    keys = [router.key(c) for c in ladder]  # weakest -> strongest
-    options = router.options(ladder, aa, usage, effort_cfg, _extra(), _ab(block=False))
-    cur = s.get("current")
-    current = keys.index(cur) if cur in keys else keys.index(live) if live in keys else None
-    manual = data.get("manual")
-    if manual and manual.startswith("local:"):
-        data["error"] = "메인 대화는 로컬 모델 태그(#%s)를 지원하지 않습니다. 허용 목록의 클라우드 모델 이름을 쓰세요" % manual[6:]
-        return
-    if manual and manual not in keys:
-        data["error"] = f"#{manual.split('/', 1)[-1]} 모델을 이 세션에서 쓸 수 없습니다"
-        return
-    route, key = _decision_key()
-    r = None
-    if manual:  # the user's tag decides: Jev is not asked
-        eff = effort_cfg if effort_cfg in pol.EFFORTS else "medium"
-        d = pol.Decision(ladder=keys, tier=keys.index(manual), effort=eff, asked=keys.index(manual),
-                         probs=[1.0 if k == manual else 0.0 for k in keys], cont=0.0, stakes=0.0,
-                         tags=[f"수동 #{manual.split('/', 1)[-1]}"], current=current if current is not None else 0)
-    else:
-        try:
-            r = api.ask(data["state"], pol.turn_questions(options), key=key, route=route,
-                           timeout=float(_cfg("timeout_s", TURN_TIMEOUT)))
-        except api.DecisionError as exc:
-            data["error"] = exc.reason()
+    j = pol.judge(r.answers, named)
+    table = sel.facts(cands, aa, ab, j.category, j.difficulty)
+    level = sel.need(j.difficulty, j.importance)
+    kept = router.drop_low_quota({router.key(c): c for c in cands}, usage)
+    label = sel.CATEGORIES.get(j.category, "기타")
+    judged = {"basis": f"{label} · 난이도 {j.difficulty} · 중요도 {pol.IMPORTANCE[j.importance]}",
+              "record": {"category": j.category, "difficulty": j.difficulty, "importance": j.importance,
+                         "score": [round(float(r.answers[k]["score"]), 3) for k in ("difficulty", "importance")],
+                         "cont": round(j.cont, 3), "fast": j.fast, "intent": j.intent, "from": data["from_key"]}}
+    tags = _stale_tags()
+    if j.cont >= pol.CONT_HOLD and assigned:
+        s["assigned"] = assigned
+
+    def pick(key="", effort="", fast=j.fast):
+        return sel.choose(table, level, lambda p: (p[0] == key if key else p[0] in kept) and effort in ("", p[1]), fast)
+
+    target = named["models"].get(j.model)
+    if j.intent == "delegate":
+        best = pick(target, named["effort"]) if target and target != "local" else []
+        s["assigned"] = {"model": target, "effort": named["effort"] or (best[0][1] if best else ""), "name": j.model}
+        tags.append("위임 지정: " + " ".join(filter(None, [j.model, named["effort"]])))
+    elif j.intent == "run" and j.model:
+        if not target:
+            data["error"] = f"{j.model}은(는) 허용 목록에 없어 현재 모델로 답합니다"
             return
-        prices = {k: router.price(k.split("/", 1)[1], aa, effort_cfg) for k in keys}
-        d = pol.decide(r.answers, keys, current, ms=r.ms, prices=prices, prefix=s.get("prefix", 0))
-    _commit_turn(data, s, agent, provider, live, d, r, aa, effort_cfg)
+        if target == "local" or not pick(target, named["effort"]):  # local, or a model of another provider/without scores
+            return fixed(target, named["effort"], "직접 지정")
+        return commit(*pick(target, named["effort"])[0], ["직접 지정", *tags], r, **judged)
+    elif j.intent == "run" and pick(effort=named["effort"]):
+        return commit(*pick(effort=named["effort"])[0], ["effort 지정", *tags], r, **judged)
+
+    ranked = passing = pick()
+    if j.fast:
+        tags.append("빠른 처리")
+    else:  # both subscriptions are flat-rate: among passing models spare the one that is running out faster
+        spared = sel.spared(providers, usage)
+        rested = [p for p in ranked if p[0].split("/", 1)[0] not in spared]
+        if rested and rested[0] != ranked[0]:
+            tags.append("구독 균형")
+        ranked = rested or ranked
+    best, last = ranked[0], (s["current"] or live, s.get("effort") or default_effort)
+    if last in table and last[0] in kept:
+        same = [p for p in ranked if p[0] == last[0]]
+        old, new = (router.price(k.split("/", 1)[1], aa, default_effort) for k in (last[0], best[0]))
+        if j.cont >= pol.CONT_HOLD:
+            if last in passing or table[best]["index"] <= table[last]["index"]:
+                best = last
+                tags.append("이어감")
+        elif same and same[0][0] != best[0] and not j.fast and not pol.switch_pays(old, new, s.get("prefix", 0)):
+            best = same[0]
+            tags.append("전환비용 유지")
+    commit(*best, tags, r, **judged)
 
 
-def _switch_to_local_on_low_quota(data: dict, agent, local: dict) -> bool:
-    """True when every subscription is low and the agent now runs on the local model. False = route as usual."""
-    providers = {c["provider"] for c in router.load(_config_path()) if router.key(c) != router.key(local)}
-    if not router.all_low(providers, _usage(providers, block=False)):
-        return False
-    on_local = (agent.model, (agent.base_url or "").rstrip("/")) == (local["model"], local["base_url"].rstrip("/"))
-    reason = _local_unavailable(local, {"goal": data["state"]["prompt"]})
-    if reason and not (on_local and reason == "다른 요청 처리 중"):  # already on local: that connection is ours
-        return False
+def _move_to_local(data: dict, agent, alias: str = "") -> str:
+    """Run this turn on a local model: a pinned alias, or the configured one behind the same guards as delegation.
+    Returns why it cannot, "" when the live agent is on it."""
+    local = _local_route(alias)
+    if not local or agent is None:
+        return "로컬 모델 설정이 없습니다" if not local else "로컬로 전환할 수 없습니다(세션 에이전트 없음)"
+    on_local = (agent.model, (agent.base_url or "").rstrip("/")) == (local["model"], str(local["base_url"]).rstrip("/"))
+    if not alias:
+        reason = _local_unavailable(local, {"goal": data["state"]["prompt"]})
+        if reason and not (on_local and reason == "다른 요청 처리 중"):  # already on local: that connection is ours
+            return f"로컬 불가({reason})"
     try:
         if not on_local:
-            _switch_provider(agent, "", _local_alias())
+            _switch_provider(agent, "", alias or _local_alias())
     except Exception as exc:  # rolled back by Hermes
-        logger.warning("decision-router: low-quota switch to local failed: %s", exc)
-        return False
-    return True
+        logger.warning("decision-router: switch to local failed: %s", exc)
+        return f"로컬 전환 실패({str(exc)[:80]})"
+    data["provider"] = str(agent.provider or "")
+    return ""
 
 
-def _commit_turn(data: dict, s: dict, agent, provider: str, live: str, d, r, aa: dict, effort_cfg: str) -> None:
+def _commit_turn(data: dict, s: dict, agent, live: str, d, r, aa: dict) -> None:
     """Move the live agent to the decided provider (if needed) and store the decision for the middleware."""
     target_provider, target = d.key.split("/", 1)
-    if agent is not None and target_provider != provider:
+    if agent is not None and target_provider != data["provider"]:
         try:
             _switch_provider(agent, target_provider, target)
         except Exception as exc:  # rolled back by Hermes: the turn runs on the live model
             data["error"] = f"provider 전환 실패({target_provider}): {str(exc)[:80]}"
             return
-        provider = str(agent.provider or "")
-        data["provider"] = provider
+        data["provider"] = str(agent.provider or "")
     data.update(decision=d, jev_ms=r.ms if r else 0, jev_tokens=r.usage.get("input_tokens") if r else None,
-                p_run=router.price(target, aa, effort_cfg),
-                p_base=router.price(data["session_model"], aa, effort_cfg))
-    s["current"], s["last"] = d.key, data
+                p_run=router.price(target, aa, d.effort),
+                p_base=router.price(data["session_model"], aa, d.effort))
+    s["current"], s["effort"], s["last"] = d.key, d.effort, data
     s["agent_key"] = f"{agent.provider}/{agent.model}" if agent is not None else live
 
 
@@ -590,7 +629,7 @@ def on_post_api_request(**kw):
     _log({"ts": round(time.time()), "kind": "turn", "session": str(kw.get("session_id") or ""), "turn": turn_id,
           "call": call, "provider": kw.get("provider"), "session_model": data.get("session_model"),
           "model": data["ran"], "applied": data.get("applied"), "effort": data.get("applied_effort"),
-          "tags": d.tags if d else [], "jev": d.replay_record() if d and call == 1 else None,
+          "tags": d.tags if d else [], "jev": d.record if d and call == 1 else None,
           "prompt_tokens": usage.get("prompt_tokens"), "cache_read": usage.get("cache_read_tokens"),
           "cache_write": usage.get("cache_write_tokens"), "from": data.get("from_key") if call == 1 else None,
           "completion_tokens": usage.get("output_tokens", usage.get("completion_tokens")),
@@ -648,6 +687,8 @@ def _make_backend():
             return {"decision_model": {"type": "string", "description": (
                 "Only when the user named a cloud model for this task: its allowed id 'provider/model'. "
                 "Omit it to let Jev choose.")},
+                "decision_effort": {"type": "string", "enum": list(pol.EFFORTS), "description": (
+                    "Only when the user named a reasoning effort for this task.")},
                 "decision_tier": {"type": "string", "enum": ["L", "A"], "description": (
                     "L (local first): use for low- to medium-complexity implementation, including multi-file work, "
                     "when YOU fixed the design and will verify it. Give exact editable files, interfaces, acceptance "
@@ -678,7 +719,9 @@ def _make_backend():
         def route_task(self, task, config):
             default = {k: v for k, v in dict(config).items() if k != "service_tier"}
             rule = _project_route()
-            retry_of = task.get("decision_retry_of")
+            retry_of, effort = task.get("decision_retry_of"), task.get("decision_effort") or ""
+            if effort and effort not in pol.EFFORTS:
+                raise DelegationRouteError(f"decision_effort '{effort}' must be one of {', '.join(pol.EFFORTS)}")
             if rule and retry_of:
                 raise DelegationRouteError("프로젝트 고정 또는 제외 상태에서는 Jev 재시도를 사용할 수 없습니다")
             if rule == EXCLUDED:
@@ -695,24 +738,39 @@ def _make_backend():
                         return {**result, "fallback_providers": []}
                 raise DelegationRouteError(f"프로젝트 고정 {rule[6:]}: {LOCAL_LABEL} 불가({reason}). 다른 모델로 옮기지 않습니다")
             if rule:  # project pin beats decision_model, #sub: tags and the local model
+                rule, _, pin_effort = rule.partition("@")
                 provider, model = rule.split("/", 1)
                 _log({"ts": round(time.time()), "kind": "task", "task": task.get("index"), "model": rule, "pin": True})
-                return {"provider": provider, "model": model, "label": "router: 프로젝트 고정", "fallback_providers": []}
+                return {"provider": provider, "model": model, "label": "router: 프로젝트 고정", "fallback_providers": [],
+                        **({"reasoning_effort": pin_effort} if pin_effort else {})}
             cands = {router.key(c): c for c in router.load(_config_path())}
             local = _local_route()
             if local:
                 cands.pop(router.key(local), None)  # the local route must pass its guards, not enter as a cloud pick
             if retry_of:
                 return _retry_task(task, cands, default, local)
-            if task.get("decision_model"):
-                pick = cands.get(task["decision_model"])
+            # What the user named in the message itself, in case the parent agent left it out of the task.
+            assigned = (_session.get(_parent_session_id()) or {}).get("assigned") or {}
+            named = task.get("decision_model") or ""
+            result = None if named else _route_manual(task, cands, local)
+            if not named and not result and assigned.get("name"):
+                named = assigned["model"] or assigned["name"]
+                if named == "local":
+                    result = _go_named_local(task, local, "직접 지정")
+            if named and not result:
+                effort = effort or (assigned.get("effort") or "" if assigned.get("model") == named else "")
+                pick = cands.get(named)
                 if not pick:  # trust boundary: only models the user allowed
-                    raise DelegationRouteError(f"decision_model '{task['decision_model']}' is not an allowed model. "
-                                               f"Allowed: {', '.join(sorted(cands))}")
-                result = _record_task({"provider": pick["provider"], "model": pick["model"], "label": "router: 사용자 지정"},
-                                      {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "manual": True})
-            else:
-                result = _route_manual(task, cands, local) or _route_task(task, cands, default, local)
+                    raise DelegationRouteError(f"'{named}' is not an allowed model. Allowed: {', '.join(sorted(cands))}")
+                result = _record_task({"provider": pick["provider"], "model": pick["model"], "label": "router: 사용자 지정",
+                                       **({"reasoning_effort": effort} if effort else {})},
+                                      {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "manual": True,
+                                       "effort": effort or None})
+            if not result:
+                result = _route_task(task, cands, default, local)
+                effort = effort or (assigned.get("effort") or "")
+                if effort and "base_url" not in result:  # a named effort without a model; the local model has only one
+                    result["reasoning_effort"] = effort
             if local:
                 # An inherited fallback must not send a task to the local model without checking its budget and lease.
                 fallbacks = result.get("fallback_providers", config.get("fallback_providers"))
@@ -901,25 +959,33 @@ def _route_manual(task: Mapping, cands: dict, local: dict | None) -> dict | None
     from agent.delegation_provider import DelegationRouteError
     text = f"{task.get('goal') or ''}\n{task.get('context') or ''}"
     local_tag, cloud = _local_alias().removeprefix("local-"), router.tag_index(cands)
-    for scope, name in router.find_tags(text):
+    for scope, name, effort in router.find_tags(text):
         if scope != "sub":
             continue
-        row = {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "manual": name}
         if name == local_tag:
-            if not local:
-                raise DelegationRouteError(f"#sub:{name}: local_alias 설정을 확인하세요")
-            reason = _local_unavailable(local, task)
-            if not reason:
-                result, reason = _go_local(task, local, row, f"수동 #sub:{name}")
-                if result:
-                    return result
-            raise DelegationRouteError(f"#sub:{name}: {LOCAL_LABEL} 불가({reason}). 원인을 확인하거나 태그를 빼세요")
+            return _go_named_local(task, local, f"수동 #sub:{name}")
         if name in cloud:
             c = cands[cloud[name]]
-            _log({**row, "model": cloud[name]})
-            return {"provider": c["provider"], "model": c["model"], "label": f"router: 수동 선택 #sub:{name}"}
+            _log({"ts": round(time.time()), "kind": "task", "task": task.get("index"), "manual": name,
+                  "model": cloud[name], "effort": effort or None})
+            return {"provider": c["provider"], "model": c["model"], "label": f"router: 수동 선택 #sub:{name}",
+                    **({"reasoning_effort": effort} if effort else {})}
         raise DelegationRouteError(f"#sub:{name}: 허용 목록 또는 로컬 별칭에 없는 이름입니다")
     return None
+
+
+def _go_named_local(task: Mapping, local: dict | None, why: str) -> dict:
+    """The user chose the local model: run there or refuse with the reason, never move the task elsewhere."""
+    from agent.delegation_provider import DelegationRouteError
+    if not local:
+        raise DelegationRouteError(f"{why}: local_alias 설정을 확인하세요")
+    reason = _local_unavailable(local, task)
+    if not reason:
+        row = {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "manual": why.rpartition(":")[2]}
+        result, reason = _go_local(task, local, row, why)
+        if result:
+            return result
+    raise DelegationRouteError(f"{why}: {LOCAL_LABEL} 불가({reason}). 원인을 확인하거나 지정을 빼세요")
 
 
 LOCAL_MAX_FAILURES = 3
@@ -990,7 +1056,7 @@ def _retry_task(task: Mapping, cands: dict, default: dict, local: dict | None) -
     session, retry_of = _parent_session_id(), task.get("decision_retry_of")
     text = f"{task.get('goal') or ''}\n{task.get('context') or ''}"
     if (not session or not isinstance(retry_of, str) or task.get("decision_model")
-            or any(scope == "sub" for scope, _ in router.find_tags(text))):
+            or any(tag[0] == "sub" for tag in router.find_tags(text))):
         raise DelegationRouteError("재시도에는 현재 세션의 Route-ID만 사용하세요. decision_model과 #sub: 태그는 함께 쓸 수 없습니다")
     with _attempt_lock():
         rows = _attempt_rows(session, retry_of)
@@ -1082,11 +1148,9 @@ def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None, r
     if tier == "A" and ready and local_key:
         options[local_key] = router.local_option(local["model"], _aa(block=False), _extra(), _ab(block=False),
                                                  _cfg("local_ab_name", ""))
-    route, key = _decision_key()
     try:
         state = pol.task_state(task.get("goal") or "", task.get("context") or "", bool(_cfg("send_context", True)))
-        r = api.ask(state, pol.task_questions(options), key=key, route=route,
-                       timeout=float(_cfg("task_timeout_s", TASK_TIMEOUT)))
+        r = _ask(state, pol.task_questions(options), float(_cfg("task_timeout_s", TASK_TIMEOUT)))
         p = pol.pick_task(r.answers, list(options))
     except api.DecisionError as exc:
         error = exc.reason()
@@ -1189,7 +1253,8 @@ def _models(args: dict, session_id: str = "", **_) -> str:
             return _ok(saved=len(set(selected)))
         if action == "pins_save":
             chosen = args.get("pins")
-            offered = {v for items in _pin_options().values() for v, _ in items} | set(pins.values())
+            offered = {v for items in _pin_options().values() for v, _ in items}
+            offered |= {f"{v}@{e}" for v in offered if not v.startswith("local:") for e in pol.EFFORTS} | set(pins.values())
             if not isinstance(chosen, dict) or not set(chosen) <= (known | set(pins)) or \
                     any(not isinstance(m, str) or m not in offered for m in chosen.values()):
                 return _ok(error="invalid project pins (unknown project, or model not in the allowed list or "
@@ -1268,7 +1333,7 @@ MODELS_SCHEMA = {
         "goal": {"type": "string", "description": "task_attempts: exact goal sent to delegate_task, for finding recent Route-IDs in this session."},
         "projects": {"type": "array", "items": {"type": "string"}, "description": "projects_save: excluded project IDs (empty removes all exclusions)."},
         "pins": {"type": "object", "additionalProperties": {"type": "string"},
-                 "description": "pins_save: {project_id: 'provider/model'} for every pinned project (omitted = unpinned)."},
+                 "description": "pins_save: {project_id: 'provider/model' or 'provider/model@effort'} for every pinned project (omitted = unpinned)."},
         "message": {"type": "string", "description": "widget only: status text shown at the top (e.g. save result)."},
         "local_alias": {"type": "string", "description": "save only: model_aliases name of the local model for "
                                                          "subagents; omit = unchanged, empty = off."},
@@ -1280,11 +1345,9 @@ MODELS_SCHEMA = {
 
 # ── /router ──────────────────────────────────────────────────────────────────────
 
-def _test_decision_api(key: str, route: str) -> str:
+def _test_decision_api() -> str:
     try:
-        opts = {"a/x": "weaker", "a/y": "stronger"}
-        r = api.ask({"prompt": "hi", "recent_turns": ["(test)"]}, pol.turn_questions(opts), key=key, route=route,
-                       timeout=8)
+        r = _ask({"prompt": "hi", "recent_turns": ["(test)"]}, pol.turn_questions(), 8)
         return f"✓ Jev 응답 {r.ms}ms ({r.usage.get('model')})"
     except api.DecisionError as exc:
         return f"✗ Jev 호출 실패: {exc.reason()}"
@@ -1300,14 +1363,14 @@ def _delegation_backend() -> str:
 
 def _doctor() -> str:
     route, key = _decision_key()
-    env = api.KEY_ENV.get(route, "TYPESAFE_API_KEY")
+    env = _key_env(route)
     cands = router.load(_config_path())
     aa = _aa_status(_aa())
     return "\n".join([
         f"Jev 경로: {route} · 키 {env}: {'있음' if key else '없음 → ~/.hermes/.env 에 추가'}",
-        _test_decision_api(key, route) if key else "✗ Jev 호출 건너뜀(키 없음)",
+        _test_decision_api() if key else "✗ Jev 호출 건너뜀(키 없음)",
         f"허용 모델 {len(cands)}개: " + (", ".join(router.key(c) for c in cands) or "없음 → 첫 설정 필요"),
-        f"AA 벤치마크: {'있음' if aa['aa_data'] else '없음 · ' + aa['help']}",
+        f"AA 벤치마크: {'있음' if aa['aa_data'] else '없음 · ' + aa['help']} · A/B 시험: {len(_ab())}개 구성",
         f"메인 대화 라우팅: {'켜짐' if _cfg('enabled', False) else '꺼짐'} · 하위 에이전트 backend: "
         f"{_delegation_backend()}{'' if _delegation_backend() == 'decision' else ' (decision 아님)'}",
         f"Jev에 보내는 문맥: {'직전 사용자 메시지 2개 포함' if _cfg('send_context', True) else '현재 메시지만'} · "
@@ -1317,11 +1380,11 @@ def _doctor() -> str:
 
 def _setup(session_key: str) -> str:
     route, key = _decision_key()
-    env = api.KEY_ENV.get(route, "TYPESAFE_API_KEY")
+    env = _key_env(route)
     if not key:
         return (f"Jev API 키가 없습니다. TypeSafe(console.typesafe.ai/keys)에서 키를 발급받아 ~/.hermes/.env 에 "
                 f"{env}=<키> 한 줄을 추가한 뒤 /router setup 을 다시 실행하세요. 키는 채팅에 붙여넣지 마세요.")
-    test = _test_decision_api(key, route)
+    test = _test_decision_api()
     if test.startswith("✗"):
         return test + " — 키 또는 네트워크를 확인하세요."
     if not router.load(_config_path()):
@@ -1423,9 +1486,7 @@ def router_command(raw_args: str = "", session_id: str = "", session_key: str = 
     t = (_session.get(session_id) or {}).get("last")
     last = ""
     if t:
-        d = t["decision"]
-        last = (f"\n이 세션 최근 결정: {d.line(t.get('applied_effort'))} · Jev 1순위 {d.ladder[d.asked]} · "
-                f"이어감 {d.cont:.2f} · 위험 {d.stakes:.2f}")
+        last = f"\n이 세션 최근 결정: {t['decision'].line(t.get('applied_effort'))}"
     rows = rep.load(_home() / "usage.jsonl", time.time() - rep.WINDOWS["7d"])
     weekly = rep.delegation_summary(rep.summarize(rows))
     return (f"decision-router 메인 대화 {'켜짐' if _cfg('enabled', False) else '꺼짐'} · 하위 에이전트 backend "

@@ -2,14 +2,14 @@
   .jr { color: var(--foreground); font-size: 13px; }
   .jr h3 { margin: 0 0 6px; }
   .jr p, .jr small { color: var(--muted-foreground); }
-  .jr .row { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(200px, 1.4fr); gap: 10px; align-items: center; padding: 5px 0; border-bottom: 1px solid var(--border); }
+  .jr .row { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(200px, 1.2fr) 110px; gap: 10px; align-items: center; padding: 5px 0; border-bottom: 1px solid var(--border); }
   .jr small { display: block; overflow-wrap: anywhere; }
   .jr select { width: 100%; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: inherit; }
   .jr button { margin-top: 8px; padding: 6px 14px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent); color: var(--card); cursor: pointer; }
 </style>
 <div class="jr">
   <h3>프로젝트별 모델 고정</h3>
-  <p>프로젝트에 모델을 고르면 그 프로젝트의 메인 대화와 하위 에이전트는 그 모델로만 실행됩니다. 목록은 등록된 로컬 모델과 허용 모델입니다. 제외 프로젝트에서 모델을 고르면 제외가 풀리고, 나중에 제외로 체크하면 고정이 풀립니다.</p>
+  <p>프로젝트에 모델을 고르면 그 프로젝트의 메인 대화와 하위 에이전트는 그 모델로만 실행됩니다. Effort를 고르지 않으면 기본 설정을 씁니다. 목록은 등록된 로컬 모델과 허용 모델입니다. 제외 프로젝트에서 모델을 고르면 제외가 풀리고, 나중에 제외로 체크하면 고정이 풀립니다.</p>
   <div id="list"></div>
   <button id="save">저장</button>
 </div>
@@ -21,20 +21,28 @@
   if (!DATA.facts.projects.length) list.textContent = "등록된 프로젝트가 없습니다.";
   for (const p of DATA.facts.projects) {
     const row = document.createElement("div"), info = document.createElement("label"), detail = document.createElement("small");
-    const sel = document.createElement("select");
+    const sel = document.createElement("select"), eff = document.createElement("select");
+    const [model, effort] = (pins[p.id] || "").split("@");
     row.className = "row"; sel.id = "pin-" + p.id; info.htmlFor = sel.id;
     detail.textContent = (p.primary_path || p.slug || "") + (excluded.has(p.id) ? " · 현재 제외됨" : "");
     info.append(document.createTextNode(p.name), detail);
-    sel.append(new Option("고정 안 함 (Jev 자동)", ""));
-    if (pins[p.id] && !offered.has(pins[p.id])) sel.append(new Option(pins[p.id] + " (현재 고정, 목록에 없음)", pins[p.id]));
+    sel.append(new Option("고정 안 함 (자동)", ""));
+    if (model && !offered.has(model)) sel.append(new Option(model + " (현재 고정, 목록에 없음)", model));
     for (const [group, items] of Object.entries(DATA.available)) {
       const og = document.createElement("optgroup"); og.label = group;
       for (const [value, label] of items) og.append(new Option(label, value));
       sel.append(og);
     }
-    sel.value = pins[p.id] || "";
-    sel.addEventListener("change", () => { if (sel.value) pins[p.id] = sel.value; else delete pins[p.id]; });
-    row.append(info, sel); list.append(row);
+    eff.setAttribute("aria-label", p.name + " Effort");
+    eff.append(new Option("Effort 기본", ""), ...["low", "medium", "high", "xhigh"].map(e => new Option(e, e)));
+    sel.value = model; eff.value = effort || "";
+    const update = () => {
+      eff.disabled = !sel.value || sel.value.startsWith("local:");  // the local model has no effort setting
+      if (eff.disabled) eff.value = "";
+      if (sel.value) pins[p.id] = sel.value + (eff.value ? "@" + eff.value : ""); else delete pins[p.id];
+    };
+    sel.addEventListener("change", update); eff.addEventListener("change", update); update();
+    row.append(info, sel, eff); list.append(row);
   }
   document.getElementById("save").addEventListener("click", e => {
     const b = e.target, show = (t, busy) => { b.textContent = t; b.disabled = busy; };

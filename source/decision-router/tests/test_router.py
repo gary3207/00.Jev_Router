@@ -20,6 +20,13 @@ USAGE = {"anthropic": {"windows": [{"label": "Current session", "used_percent": 
          "openai-codex": {"unavailable_reason": "x"}}
 
 
+def ab_row(name, effort, missed=0):
+    """Two questions per category (L1, L5); ``missed`` reasoning answers were wrong."""
+    levels = {c: [[1, 1], [0, 0], [0, 0], [0, 0], [1, 1]] for c in ("coding", "reasoning", "summary", "classification")}
+    levels["reasoning"] = [[int(missed < 2), 1], [0, 0], [0, 0], [0, 0], [int(missed < 1), 1]]
+    return {"name": name, "effort": effort, "levels": levels, "secs": dict.fromkeys(levels, 60)}
+
+
 class RouterTest(unittest.TestCase):
     def test_has_test_command(self):
         for text in ("Test command: pytest -q", "goal\n테스트 명령: python3 -m unittest", "x. test command:make t"):
@@ -100,57 +107,47 @@ class RouterTest(unittest.TestCase):
         data = json.loads(html[len("<script>const D = "):-len(";</script>")].replace("<\\/", "</"))
         self.assertEqual(data["facts"], {"effort": "medium"})
 
-    def test_ladder_orders_by_aa_and_reports_missing(self):
-        cands = [{"provider": "anthropic", "model": "claude-opus-5-5"}, {"provider": "openai-codex", "model": "gpt-6.1-sol"},
-                 {"provider": "x", "model": "unknown"}]
-        order, missing = router.ladder(cands, AA, "medium")
-        self.assertEqual([c["model"] for c in order], ["gpt-6.1-sol", "claude-opus-5-5"])
-        self.assertEqual(missing, ["x/unknown"])
+    def test_price(self):
         self.assertEqual(router.price("claude-opus-5.5", AA, "medium"), [4, 20])
         self.assertIsNone(router.price("gpt-6.1-sol", AA, "medium"))
 
-
-    def test_parse_ab_only_uses_yeongeok_table(self):
-        text = ("# README\n| 순위 | 구성 |\n| --- | --- |\n| 1 | Other | high | 1/1 | 1/1 | 1/1 | 1/1 | **4/4** | 1분 | 1 |\n\n"
-                "### 영역별 점수\n\n"
-                "| 순위 | 구성 | 추론 강도 | 코딩 | 추론 | 요약 | 분류 | 전체 | 총 소요시간 | tok/s |\n"
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
-                "| 🥇 | Claude Opus 5.6 (high) | high | 53/53 | 40/40 | 15/15 | 15/15 | **123/123** | 15분 | 67.7 ‡ |\n"
-                "| 4 | Muse Glimmer 1.5 | xhigh | 53/53 | 39/40 | 15/15 | 14/15 | **121/123** | 5시간 29분 | 46.1 |\n"
-                "| 5 | Bad | high | 1/1 | 1/1 | 1/1 | 1/1 | N/A | 1분 | 1 |\n\n"
-                "### 다음\n| 1 | Later | high | 1/1 | 1/1 | 1/1 | 1/1 | **4/4** | 1분 | 1 |\n")
-        self.assertEqual(router.parse_ab(text), [
-            {"name": "Claude Opus 5.6 (high)", "effort": "high", "coding": "53/53", "reasoning": "40/40", "total": "123/123"},
-            {"name": "Muse Glimmer 1.5", "effort": "xhigh", "coding": "53/53", "reasoning": "39/40", "total": "121/123"}])
-        with self.assertRaises(ValueError):
-            router.parse_ab("# no table\n")
-
     def test_ab_text_orders_efforts_and_matches_by_slug(self):
-        rows = [
-            {"name": "Claude Opus 5.6 (high)", "effort": "high", "coding": "53/53", "reasoning": "40/40", "total": "123/123"},
-            {"name": "Claude Opus 5.6 (medium)", "effort": "medium", "coding": "53/53", "reasoning": "39/40", "total": "122/123"},
-            {"name": "Muse Glimmer 1.5", "effort": "xhigh", "coding": "53/53", "reasoning": "39/40", "total": "121/123"},
-            {"name": "Muse Glimmer 1.5 + DFlash", "effort": "high", "coding": "53/53", "reasoning": "40/40", "total": "123/123"},
-        ]
+        rows = [ab_row("Claude Opus 5.6", "high"), ab_row("Claude Opus 5.6", "medium", missed=1),
+                ab_row("Muse Glimmer 1.5", "xhigh", missed=2), ab_row("Muse Glimmer 1.5 + DFlash", "high")]
         self.assertEqual(router.ab_text("claude-opus-5-6", rows),
-                         "실측 정답률(우선) medium 122/123(코딩 53/53, 추론 39/40); high 123/123(코딩 53/53, 추론 40/40)")
-        self.assertEqual(router.ab_text("Muse-Glimmer-1.5", rows),
-                         "실측 정답률(우선) xhigh 121/123(코딩 53/53, 추론 39/40)")
+                         "실측 정답률(우선) medium 7/8(코딩 2/2, 추론 1/2); high 8/8(코딩 2/2, 추론 2/2)")
+        self.assertEqual(router.ab_text("Muse-Glimmer-1.5", rows), "실측 정답률(우선) xhigh 6/8(코딩 2/2, 추론 0/2)")
         self.assertEqual(router.ab_text("unknown", rows), "")
         self.assertEqual(router.ab_text("anything", rows, name="Muse Glimmer 1.5 + DFlash"),
-                         "실측 정답률(우선) high 123/123(코딩 53/53, 추론 40/40)")
+                         "실측 정답률(우선) high 8/8(코딩 2/2, 추론 2/2)")
+
+    def test_find_named(self):
+        keys = ["anthropic/claude-opus-5-6", "openai-codex/gpt-6.2-sol", "openai-codex/gpt-6.1-terra"]
+        for text, models, effort in (
+                ("Opus 5.6 xhigh로 위임해줘", {"opus 5.6": keys[0]}, "xhigh"),
+                ("오퍼스 5.6 하이로 해줘", {"opus 5.6": keys[0]}, "high"),
+                ("GPT-6.2 Sol medium으로 고쳐줘", {"sol 6.2": keys[1]}, "medium"),
+                ("claude-opus-5-6으로", {"opus 5.6": keys[0]}, ""),
+                ("Opus max로", {"opus": keys[0]}, "xhigh"),
+                ("Opus 5.5로 해줘", {"opus 5.5": None}, ""),
+                ("하이쿠로 해줘", {"haiku": None}, ""),
+                ("글리머로 돌려줘", {"glimmer": "local"}, ""),
+                ("effort xhigh로 깊게", {}, "xhigh"),
+                ("테라바이트 단위로, 테라폼 코드, 솔직히 하이라이트만 max(a, b)", {}, "")):
+            self.assertEqual(router.find_named(text, keys, "local-glimmer"), {"models": models, "effort": effort}, text)
+        self.assertEqual(router.find_named("로컬로 해줘", keys), {"models": {"local": None}, "effort": ""})
 
     def test_options_with_ab_and_local_option(self):
-        ab = [{"name": "Claude Opus 5.6 (high)", "effort": "high", "coding": "53/53", "reasoning": "40/40", "total": "123/123"}]
+        ab = [ab_row("Claude Opus 5.6", "high")]
         aa = {"claude-opus-5-6-medium": {"name": "Claude Opus 5.6 (Medium)", "evaluations": {
             "artificial_analysis_intelligence_index": 55}, "pricing": {"price_1m_input_tokens": 5, "price_1m_output_tokens": 25}}}
         o = router.options([{"provider": "anthropic", "model": "claude-opus-5.6"},
                             {"provider": "x", "model": "unknown-x"}], aa, USAGE, "medium", ab=ab)
         self.assertTrue(o["anthropic/claude-opus-5.6"].startswith(
-            "실측 정답률(우선) high 123/123(코딩 53/53, 추론 40/40) | 보조 AA[Claude Opus 5.6]"), o["anthropic/claude-opus-5.6"])
+            "실측 정답률(우선) high 8/8(코딩 2/2, 추론 2/2) | 보조 AA[Claude Opus 5.6]"), o["anthropic/claude-opus-5.6"])
         self.assertTrue(o["x/unknown-x"].startswith("실측 없음 | 벤치마크 없음 | 잔량 정보 없음"), o["x/unknown-x"])
         local = router.local_option("claude-opus-5.6", {"claude-opus-5-6": aa["claude-opus-5-6-medium"]}, {}, ab)
-        self.assertIn("실측 정답률(우선) high 123/123", local)
+        self.assertIn("실측 정답률(우선) high 8/8", local)
         self.assertNotIn("$5/$25", local)  # pricing removed
         self.assertTrue(local.endswith("로컬: 비용 없음, 구독 소모 없음"), local)
 

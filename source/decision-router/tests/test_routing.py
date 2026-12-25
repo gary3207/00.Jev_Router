@@ -41,10 +41,19 @@ sys.modules["router_pkg2"] = plugin
 _spec.loader.exec_module(plugin)
 api, pol, rep = plugin.api, plugin.pol, plugin.rep
 
-AA = [{"slug": s, "evaluations": {"artificial_analysis_intelligence_index": v},
-       "pricing": {"price_1m_input_tokens": pin, "price_1m_output_tokens": pout}}
-      for s, v, pin, pout in [("claude-haiku-5-5-medium", 30, 1, 5), ("claude-sonnet-5-medium", 45, 2, 10),
-                              ("claude-opus-5-5-medium", 55, 5, 25), ("gpt-6-sol-medium", 50, 2, 10)]]
+def aa_row(slug, index, cost, pin, pout):
+    return {"slug": slug, "pricing": {"price_1m_input_tokens": pin, "price_1m_output_tokens": pout},
+            "evaluations": {"artificial_analysis_intelligence_index": index, "artificial_analysis_engineering_index": index},
+            "artificial_analysis_intelligence_index_cost": {"cost_per_task": {"total_cost": cost}},
+            "performance_v3": {"mean_output_tokens_per_second": 100, "mean_time_to_first_answer_token_seconds": 100 / cost}}
+
+
+# index and cost per effort: haiku 30.., sol 50.., opus 60..; a costlier pair is also the faster one here
+AA = [aa_row(f"{m}-{e}", index + i, cost + i / 10, pin, pout)
+      for m, index, cost, pin, pout in [("claude-haiku-5-5", 30, 0.1, 1, 5), ("claude-sonnet-5", 45, 1, 2, 10),
+                                        ("claude-opus-5-5", 60, 2, 5, 25), ("gpt-6-sol", 50, 0.5, 2, 10)]
+      for i, e in enumerate(("low", "medium", "high", "xhigh"))]
+HAIKU, SOL, OPUS = "anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol", "anthropic/claude-opus-5-5"
 
 
 class Ctx:
@@ -58,10 +67,22 @@ class Ctx:
         self.settings[k] = v
 
 
-def answers(probs, effort=1.0, cont=0.0, stakes=0.0):
+def answers(probs, effort=1.0):
+    """Subagent questions: the API picks the model."""
     return {"model": {"type": "choice", "probabilities": probs},
-            "effort": {"type": "score", "score": effort, "probabilities": {}},
-            "continuation": {"type": "noul", "noul": cont}, "stakes": {"type": "noul", "noul": stakes}}
+            "effort": {"type": "score", "score": effort, "probabilities": {}}}
+
+
+def judged(difficulty=1, importance=1, category="other", cont=0.0, fast=0.0, named=None, which=None):
+    """Main-turn questions: the API judges the work; difficulty is 1..5."""
+    a = {"category": {"type": "choice", "probabilities": {category: 0.9}},
+         "difficulty": {"type": "score", "score": difficulty - 1, "probabilities": {}},
+         "importance": {"type": "score", "score": importance, "probabilities": {}},
+         "continuation": {"type": "noul", "noul": cont}, "fast": {"type": "noul", "noul": fast}}
+    for k, v in (("named", named), ("which", which)):
+        if v:
+            a[k] = {"type": "choice", "probabilities": {v: 0.9}}
+    return a
 
 
 class Base(unittest.TestCase):
@@ -70,7 +91,7 @@ class Base(unittest.TestCase):
             f.unlink()
         (HOME / "decision-router").mkdir(exist_ok=True)
         (HOME / "decision-router" / "aa-cache.json").write_text(json.dumps(AA))
-        (HOME / "decision-router" / "ab-cache.json").write_text("[]")
+        (HOME / "decision-router" / "ab-scores.json").write_text("[]")
         plugin._ctx = Ctx()
         # module-level stubs can be replaced by other test files at discover time; pin what routing reads
         plugin._home, plugin._env, plugin._effort = (lambda: HOME / "decision-router"), ENV.get, (lambda: "medium")
@@ -180,7 +201,10 @@ class ProjectPinTest(Base):
         self.assertIn("error", self.models(action="pins_save", pins={"p1": "anthropic/claude-opus-5-5"}))  # not allowed
         self.assertIn("error", self.models(action="pins_save", pins={"p1": "local:nope"}))
         self.assertEqual(self.models(action="projects_show")["pins"], {})
-        self.assertEqual(self.models(action="pins_save", pins={"p1": "local:local-qwen4"})["saved"], 1)
+        self.assertIn("error", self.models(action="pins_save", pins={"p1": "openai-codex/gpt-6-sol@max"}))
+        self.assertIn("error", self.models(action="pins_save", pins={"p1": "local:local-qwen4@high"}))
+        self.assertEqual(self.models(action="projects_show")["pins"], {})
+        self.assertEqual(self.models(action="pins_save", pins={"p1": "local:local-qwen4", "p2": "openai-codex/gpt-6-sol@high"})["saved"], 2)
 
     def test_pin_widget_offers_only_allowed_and_local_models(self):
         self.models(action="pins_save", pins={"p1": "anthropic/claude-haiku-5-5"})
@@ -230,6 +254,15 @@ class ProjectPinTest(Base):
         self.assertEqual(data["decision"].key, "openai-codex/gpt-6-sol")
         self.assertIn("프로젝트 고정", data["decision"].line())
 
+    def test_pinned_effort_applies_to_main_turn_and_delegation(self):
+        agent = types.SimpleNamespace(provider="openai-codex", model="gpt-6-sol")
+        data = {"state": {}, "pin": "openai-codex/gpt-6-sol@xhigh"}
+        plugin._decide_turn(data, "pin-e", agent, "openai-codex", "gpt-6-sol")
+        self.assertEqual((data["decision"].key, data["decision"].effort), ("openai-codex/gpt-6-sol", "xhigh"))
+        with patch.object(plugin, "_project_route", return_value="openai-codex/gpt-6-sol@xhigh"):
+            r = plugin._make_backend().route_task({"goal": "x"}, {"model": ""})
+        self.assertEqual((r["model"], r["reasoning_effort"]), ("gpt-6-sol", "xhigh"))
+
     def test_pinned_project_main_turn_without_agent_cannot_cross_provider(self):
         data = {"state": {}, "pin": "openai-codex/gpt-6-sol"}
         plugin._decide_turn(data, "pin-s2", None, "anthropic", "claude-haiku-5-5")
@@ -268,36 +301,25 @@ class DecisionTransportTest(unittest.TestCase):
 class PolicyTest(unittest.TestCase):
     L = ["a/weak", "a/mid", "a/strong"]
 
-    def test_steps_down_only_with_mass_and_holds_on_continuation(self):
-        d = pol.decide(answers({"a/weak": 0.7, "a/mid": 0.2, "a/strong": 0.1}), self.L, current=2)
-        self.assertEqual(d.key, "a/weak")
-        d = pol.decide(answers({"a/weak": 0.7, "a/mid": 0.2, "a/strong": 0.1}, cont=0.9), self.L, current=2)
-        self.assertEqual((d.key, d.tags), ("a/strong", ["이어감"]))
+    def test_judge_reads_levels_and_rounds_up_when_a_mistake_is_costly(self):
+        j = pol.judge(judged(2.3, 1, "coding"))
+        self.assertEqual((j.category, j.difficulty, j.importance, j.intent), ("coding", 2, 1, "mention"))
+        self.assertEqual(pol.judge(judged(2.3, 2)).difficulty, 3)
+        self.assertEqual(pol.judge(judged(2.04, 2)).difficulty, 2)
+        self.assertEqual(pol.judge(judged(5, 2)).difficulty, 5)
 
-    def test_stakes_never_steps_down_and_raises_effort(self):
-        d = pol.decide(answers({"a/weak": 0.9, "a/mid": 0.1}, effort=0, stakes=0.9), self.L, current=1)
-        self.assertEqual((d.key, d.effort), ("a/mid", "medium"))
-        self.assertIn("위험", d.tags)
+    def test_model_questions_only_when_a_model_is_named(self):
+        self.assertNotIn("named", pol.turn_questions({"models": {}, "effort": ""}))
+        self.assertIn("named", pol.turn_questions({"models": {}, "effort": "high"}))
+        q = pol.turn_questions({"models": {"opus": "a/opus", "sol": None}, "effort": ""})
+        self.assertEqual(list(q["which"]["criteria"]), ["opus", "sol"])
 
-    def test_steps_up_with_half_mass(self):
-        d = pol.decide(answers({"a/weak": 0.3, "a/mid": 0.2, "a/strong": 0.5}, effort=3), self.L, current=0)
-        self.assertEqual((d.key, d.effort), ("a/strong", "xhigh"))
-
-    def test_step_down_must_repay_cache_rewrite(self):
-        prices = {"a/weak": [1, 5], "a/mid": [2, 10], "a/strong": [5, 25]}
-        # mid saves 0.3/turn x 5 turns = 1.5 < rewrite 2.5 at a 1M prefix: stay on strong
-        d = pol.decide(answers({"a/mid": 0.9, "a/weak": 0.05}), self.L, current=2, prices=prices, prefix=1_000_000)
-        self.assertEqual((d.key, d.tags), ("a/strong", ["전환비용 유지", "유지(Jev:mid)"]))
-        # weak saves 0.4/turn x 5 = 2.0 >= rewrite 1.25: switch
-        d = pol.decide(answers({"a/weak": 0.9}), self.L, current=2, prices=prices, prefix=1_000_000)
-        self.assertEqual(d.key, "a/weak")
-        # without prices or prefix (first turn) the gate is off
-        self.assertEqual(pol.decide(answers({"a/mid": 0.9, "a/weak": 0.05}), self.L, current=2).key, "a/mid")
-
-    def test_step_up_not_blocked_by_cost(self):
-        prices = {"a/weak": [1, 5], "a/mid": [2, 10], "a/strong": [5, 25]}
-        d = pol.decide(answers({"a/strong": 0.9}), self.L, current=0, prices=prices, prefix=10_000_000)
-        self.assertEqual(d.key, "a/strong")
+    def test_switch_must_repay_cache_rewrite(self):
+        # 5 -> 2: saves 0.3/turn x 5 = 1.5 < rewrite 2.5; 5 -> 1: 0.4 x 5 = 2.0 >= 1.25
+        self.assertFalse(pol.switch_pays([5, 25], [2, 10], 1_000_000))
+        self.assertTrue(pol.switch_pays([5, 25], [1, 5], 1_000_000))
+        self.assertTrue(pol.switch_pays([5, 25], [2, 10], 0))  # nothing cached yet
+        self.assertTrue(pol.switch_pays(None, [2, 10], 1_000_000))
 
     def test_pick_task(self):
         p = pol.pick_task(answers({"a/weak": 0.1, "a/mid": 0.6, "a/strong": 0.3}, effort=2), self.L)
@@ -312,20 +334,18 @@ class MainTurnTest(Base):
                                      api_call_count=1, api_mode="anthropic_messages")
 
     def test_swaps_model_and_effort_within_session_provider(self):
-        self.save("anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-5", "openai-codex/gpt-6-sol")
-        self.reply = answers({"anthropic/claude-haiku-5-5": 0.8, "anthropic/claude-sonnet-5": 0.15,
-                              "anthropic/claude-opus-5-5": 0.05}, effort=0)
+        self.save(HAIKU, OPUS, SOL)
+        self.reply = judged(1)
         out = self.turn()
         state, questions, kw = self.asked[0]
-        self.assertEqual(list(questions["model"]["criteria"]),  # session provider only, weakest -> strongest
-                         ["anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-5", "anthropic/claude-opus-5-5"])
+        self.assertEqual(set(questions), {"category", "difficulty", "importance", "continuation", "fast"})
         self.assertEqual(kw["key"], "apikey_secret")
         self.assertEqual(state["prompt"], "build me a parser")
         req = out["request"]
         self.assertEqual(req["model"], "claude-haiku-5-5")
         self.assertNotIn("thinking", req)  # haiku: no thinking
         self.assertLessEqual(req["max_tokens"], 64000)
-        # tool-loop call of the same turn reuses the decision without asking Jev again
+        # tool-loop call of the same turn reuses the decision without asking again
         again = plugin.on_llm_request(turn_id="t1", session_id="s1", provider="anthropic", api_call_count=2,
                                       request={"model": "claude-opus-5-5"})
         self.assertEqual((again["request"]["model"], len(self.asked)), ("claude-haiku-5-5", 1))
@@ -334,25 +354,35 @@ class MainTurnTest(Base):
                                    usage={"prompt_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100})
         head = plugin.on_transform_llm_output(turn_id="t1", response_text="hello")
         self.assertTrue(head.startswith("```\n⚙️ claude-haiku-5-5") and head.endswith("```\n\nhello"))
+        self.assertIn("기타 · 난이도 1 · 중요도 보통", head)
         self.assertIsNone(plugin.on_transform_llm_output(turn_id="t1", response_text=head))  # once per turn
         log = (HOME / "decision-router" / "usage.jsonl").read_text()
         row = json.loads(log.splitlines()[0])
         self.assertEqual((row["applied"], row["p_run"], row["p_base"]), ("claude-haiku-5-5", [1, 5], [5, 25]))
+        self.assertEqual((row["jev"]["category"], row["jev"]["difficulty"]), ("other", 1))
         self.assertNotIn("apikey_secret", log)
+        self.assertNotIn("build me a parser", log)
 
     def test_adaptive_effort_on_non_haiku(self):
-        self.save("anthropic/claude-sonnet-5")
-        self.reply = answers({"anthropic/claude-sonnet-5": 0.9}, effort=2)
+        self.save(HAIKU, OPUS)
+        self.reply = judged(5, 2)
         req = self.turn()["request"]
-        self.assertEqual((req["model"], req["output_config"]["effort"]), ("claude-sonnet-5", "high"))
+        self.assertEqual((req["model"], req["output_config"]["effort"]), ("claude-opus-5-5", "low"))
 
     def test_codex_effort(self):
-        self.save("openai-codex/gpt-6-sol")
-        (HOME / "decision-router" / "aa-cache.json").write_text(json.dumps(
-            AA + [{"slug": "gpt-6-astra-medium", "evaluations": {"artificial_analysis_intelligence_index": 60}}]))
-        self.reply = answers({"openai-codex/gpt-6-sol": 0.9}, effort=0)
+        self.save(SOL)
+        self.reply = judged(1)
         req = self.turn(provider="openai-codex", model="gpt-6-astra", request={"model": "gpt-6-astra"})["request"]
         self.assertEqual((req["model"], req["reasoning"]["effort"]), ("gpt-6-sol", "low"))
+
+    def test_another_api_is_only_settings(self):
+        plugin._ctx = Ctx(api_url="https://other/v1", api_model="m2", api_key_env="OTHER_KEY")
+        self.save(HAIKU)
+        self.reply = judged(1)
+        with patch.dict(ENV, {"OTHER_KEY": "k2"}):
+            self.turn()
+        kw = self.asked[0][2]
+        self.assertEqual((kw["url"], kw["model"], kw["key"]), ("https://other/v1", "m2", "k2"))
 
     def test_fails_open(self):
         self.save("anthropic/claude-haiku-5-5")
@@ -362,7 +392,6 @@ class MainTurnTest(Base):
 
     def test_skips_without_aa_score_or_when_disabled(self):
         self.save("anthropic/claude-mystery")
-        self.reply = answers({})
         self.assertIsNone(self.turn())
         self.assertEqual(self.asked, [])
         self.assertIn("AA 점수 없음", plugin._turn["t1"]["skip"])
@@ -399,45 +428,144 @@ class CrossProviderTest(Base):
     def _collect_pre_llm_call_context(self, agent, text, turn_id):  # name of the Hermes frame the plugin looks for
         plugin.on_pre_llm_call(session_id="s1", turn_id=turn_id, user_message=text, platform="desktop")
 
+    def say(self, agent, turn_id, reply, text="build me a parser"):
+        self.reply = reply
+        self._collect_pre_llm_call_context(agent, text, turn_id)
+        return plugin._turn[turn_id]
+
+    def quota(self, **used):
+        for p, week in used.items():
+            (HOME / "decision-router" / f"quota-{p.replace('_', '-')}.json").write_text(json.dumps(
+                {"windows": [{"label": "Session", "used_percent": 0}, {"label": "Current week", "used_percent": week}]}))
+
     def test_switches_provider_before_request_and_keeps_baseline(self):
-        self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+        self.save(HAIKU, SOL, OPUS)
         agent = FakeAgent("anthropic", "claude-opus-5-5")
-        self.reply = answers({"openai-codex/gpt-6-sol": 0.9, "anthropic/claude-opus-5-5": 0.1}, effort=0)
-        self._collect_pre_llm_call_context(agent, "build me a parser", "t1")
-        self.assertEqual(list(self.asked[0][1]["model"]["criteria"]),  # every allowed provider, weakest -> strongest
-                         ["anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol", "anthropic/claude-opus-5-5"])
+        self.say(agent, "t1", judged(5, 1))  # needs 72.5% of 63: sol at 50 is enough and cheapest
         self.assertEqual(agent.switched, [("openai-codex", "gpt-6-sol", "codex_responses")])
         out = plugin.on_llm_request(turn_id="t1", session_id="s1", provider="openai-codex", model="gpt-6-sol",
                                     request={"model": "gpt-6-sol"}, api_call_count=1, api_mode="codex_responses")
         self.assertEqual((out["request"]["model"], out["request"]["reasoning"]["effort"]), ("gpt-6-sol", "low"))
         self.assertEqual(len(self.asked), 1)  # the middleware reuses the pre_llm_call decision
         self.assertEqual(plugin._turn["t1"]["p_base"], [5, 25])  # cost baseline stays the session's own model
-        # next turn starts on the switched agent: same baseline, hysteresis from gpt-6-sol, back to anthropic
-        self.reply = answers({"anthropic/claude-opus-5-5": 0.9, "openai-codex/gpt-6-sol": 0.1})
-        self._collect_pre_llm_call_context(agent, "now review the architecture", "t2")
+        data = self.say(agent, "t2", judged(5, 2), "now review the architecture")
         self.assertEqual(agent.switched[-1][:2], ("anthropic", "claude-opus-5-5"))
-        self.assertEqual(plugin._session["s1"]["base"], "anthropic/claude-opus-5-5")
-        self.assertEqual(plugin._turn["t2"]["from_key"], "openai-codex/gpt-6-sol")  # the model that ran last turn
+        self.assertEqual(plugin._session["s1"]["base"], OPUS)
+        self.assertEqual(data["from_key"], SOL)  # the model that ran last turn
 
     def test_from_key_is_last_model_run_when_agent_not_moved(self):
-        self.save("anthropic/claude-haiku-5-5", "anthropic/claude-opus-5-5")
+        self.save(HAIKU, OPUS)
         agent = FakeAgent("anthropic", "claude-opus-5-5")  # same provider: the agent object keeps opus
-        self.reply = answers({"anthropic/claude-haiku-5-5": 0.9})
-        self._collect_pre_llm_call_context(agent, "x", "t1")
-        self._collect_pre_llm_call_context(agent, "y", "t2")
-        self.assertEqual(plugin._turn["t1"]["from_key"], "anthropic/claude-opus-5-5")
-        self.assertEqual(plugin._turn["t2"]["from_key"], "anthropic/claude-haiku-5-5")
+        self.assertEqual(self.say(agent, "t1", judged(1))["from_key"], OPUS)
+        self.assertEqual(self.say(agent, "t2", judged(1))["from_key"], HAIKU)
 
     def test_failed_switch_leaves_turn_on_live_model(self):
-        self.save("anthropic/claude-haiku-5-5", "openai-codex/gpt-6-sol")
+        self.save(HAIKU, SOL)
         agent = FakeAgent("anthropic", "claude-opus-5-5")
         agent.switch_model = lambda **kw: (_ for _ in ()).throw(ValueError("no base_url"))
-        self.reply = answers({"openai-codex/gpt-6-sol": 0.9})
-        self._collect_pre_llm_call_context(agent, "x", "t1")
-        self.assertNotIn("decision", plugin._turn["t1"])
-        self.assertIn("provider 전환 실패", plugin._turn["t1"]["error"])
+        data = self.say(agent, "t1", judged(5))
+        self.assertNotIn("decision", data)
+        self.assertIn("provider 전환 실패", data["error"])
         self.assertIsNone(plugin.on_llm_request(turn_id="t1", session_id="s1", provider="anthropic",
                                                 request={"model": "claude-opus-5-5"}))
+
+    def test_follow_up_keeps_model_and_effort_unless_a_stronger_one_is_needed(self):
+        self.save(HAIKU, SOL, OPUS)
+        agent = FakeAgent("anthropic", "claude-opus-5-5")
+        self.assertEqual(self.say(agent, "t1", judged(5))["decision"].key, SOL)
+        d = self.say(agent, "t2", judged(1, cont=0.9), "응 진행해")["decision"]
+        self.assertEqual((d.key, d.effort, d.tags), (SOL, "low", ["이어감"]))
+        self.assertEqual(self.say(agent, "t3", judged(5, 2, cont=0.9), "이제 배포해")["decision"].key, OPUS)
+
+    def test_new_topic_steps_down_only_when_the_cache_rewrite_pays(self):
+        self.save(SOL, OPUS)
+        agent = FakeAgent("anthropic", "claude-opus-5-5")
+        self.say(agent, "t1", judged(5, 2))
+        plugin._session["s1"]["prefix"] = 100_000
+        d = self.say(agent, "t2", judged(1))["decision"]  # opus 5 -> sol 2 does not repay
+        self.assertEqual((d.key, d.tags), (OPUS, ["전환비용 유지"]))
+        self.save(HAIKU, OPUS)
+        self.assertEqual(self.say(agent, "t3", judged(1))["decision"].key, HAIKU)  # 5 -> 1 does
+
+    def test_weekly_quota_gap_moves_work_to_the_fuller_subscription(self):
+        self.save(SOL, OPUS)
+        agent = FakeAgent("openai-codex", "gpt-6-sol")
+        self.quota(openai_codex=80, anthropic=61)  # 19 points: still the cheapest
+        self.assertEqual(self.say(agent, "t1", judged(5))["decision"].key, SOL)
+        self.quota(openai_codex=80, anthropic=60)
+        d = self.say(agent, "t2", judged(5))["decision"]
+        self.assertEqual((d.key, d.tags), (OPUS, ["구독 균형"]))
+        self.save(SOL, HAIKU)
+        self.assertEqual(self.say(agent, "t3", judged(5))["decision"].key, SOL)  # haiku does not pass: no balancing
+
+    def test_low_quota_provider_is_left_out(self):
+        self.save(SOL, OPUS)
+        self.quota(openai_codex=96, anthropic=90)
+        self.assertEqual(self.say(FakeAgent("openai-codex", "gpt-6-sol"), "t1", judged(1))["decision"].key, OPUS)
+
+    def test_fast_request_takes_the_fastest_passing_pair(self):
+        self.save(HAIKU, SOL, OPUS)
+        d = self.say(FakeAgent("anthropic", "claude-opus-5-5"), "t1", judged(1, fast=0.9), "빨리 해줘")["decision"]
+        self.assertEqual((d.key, d.effort, d.tags), (OPUS, "xhigh", ["빠른 처리"]))
+
+    def test_named_model_and_effort_run_the_turn(self):
+        self.save(HAIKU, SOL, OPUS)
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        d = self.say(agent, "t1", judged(1, named="run"), "이건 오퍼스 5.5 xhigh로 해줘")["decision"]
+        self.assertEqual((d.key, d.effort, d.tags), (OPUS, "xhigh", ["직접 지정"]))
+        d = self.say(agent, "t2", judged(5, named="run"), "하이쿠로 해줘")["decision"]  # below the bar: still the user's pick
+        self.assertEqual((d.key, d.effort), (HAIKU, "xhigh"))
+        d = self.say(agent, "t3", judged(1, named="run"), "effort high로 검토해줘")["decision"]
+        self.assertEqual((d.effort, d.tags), ("high", ["effort 지정"]))
+        d = self.say(agent, "t4", judged(1, named="mention"), "Opus가 뭐야?")["decision"]
+        self.assertEqual(d.key, HAIKU)
+        d = self.say(agent, "t5", judged(1, named="run", which="sol"), "Opus 말고 Sol로 해줘")["decision"]
+        self.assertEqual(d.key, SOL)
+
+    def test_named_model_that_is_not_allowed_is_not_replaced_silently(self):
+        self.save(HAIKU, OPUS)
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        for turn_id, text in (("t1", "소넷으로 해줘"), ("t2", "Opus 5.4로 해줘")):
+            data = self.say(agent, turn_id, judged(1, named="run"), text)
+            self.assertNotIn("decision", data)
+            self.assertIn("허용 목록에 없어", data["error"])
+
+    def test_model_named_for_delegation_reaches_the_task(self):
+        self.save(HAIKU, SOL, OPUS)
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        route = lambda **task: plugin._make_backend().route_task({"goal": "x", **task}, {"model": ""})
+        with patch.object(plugin, "_parent_session_id", return_value="s1"):
+            d = self.say(agent, "t1", judged(1, named="delegate"), "Opus 5.5 xhigh로 이 업무를 위임해줘")["decision"]
+            self.assertEqual((d.key, d.tags), (HAIKU, ["위임 지정: opus 5.5 xhigh"]))  # the main turn follows the rule
+            asked = len(self.asked)
+            r = route()
+            self.assertEqual((r["provider"] + "/" + r["model"], r["reasoning_effort"]), (OPUS, "xhigh"))
+            r = route(decision_model=SOL, decision_effort="high")  # what the parent passes wins
+            self.assertEqual((r["model"], r["reasoning_effort"]), ("gpt-6-sol", "high"))
+            self.assertEqual(route(decision_model=OPUS)["reasoning_effort"], "xhigh")
+            self.assertEqual(len(self.asked), asked)
+            self.say(agent, "t2", judged(1, cont=0.9), "응 진행해")
+            self.assertEqual(route()["model"], "claude-opus-5-5")  # still the same request
+            self.say(agent, "t3", judged(1), "다른 일 하자")
+            self.reply = answers({HAIKU: 0.9})
+            self.assertEqual(route()["model"], "claude-haiku-5-5")
+            self.say(agent, "t4", judged(1, named="delegate"), "소넷한테 위임해줘")
+            with self.assertRaises(RouteError):
+                route()
+            self.say(agent, "t5", judged(1, named="delegate"), "effort xhigh로 위임해줘")
+            self.reply = answers({SOL: 0.9})
+            self.assertEqual((route()["model"], route()["reasoning_effort"]), ("gpt-6-sol", "xhigh"))
+        with self.assertRaises(RouteError):
+            route(decision_effort="max")
+
+    def test_old_scores_are_flagged(self):
+        import os
+        self.save(HAIKU)
+        old = time.time() - 9 * 86400
+        os.utime(HOME / "decision-router" / "ab-scores.json", (old, old))
+        with patch.object(plugin, "_fetch_ab", side_effect=ValueError("layout")):
+            d = self.say(FakeAgent("anthropic", "claude-haiku-5-5"), "t1", judged(1))["decision"]
+        self.assertEqual(d.tags, ["A/B 점수 9일 전"])
 
 
 class BackendTest(Base):
@@ -777,13 +905,11 @@ class LocalTest(Base):
             plugin._decide_turn(data, "s1", agent, "anthropic", "claude-haiku-5-5")
             self.assertEqual(calls, [("", "local-flash")])
             self.assertEqual((data["decision"].key, data["decision"].tags), ("custom/glm-5.3-flash", ["잔량 부족 → 로컬"]))
-            self.assertEqual(plugin._session["s1"]["quota_local"], "custom/glm-5.3-flash")
             self.assertEqual(self.asked, [])
             self.quota(anthropic=3, openai_codex=3)
-            self.reply = answers({"anthropic/claude-haiku-5-5": 0.9, "openai-codex/gpt-6-sol": 0.1})
+            self.reply = judged(1, cont=0.9)
             data2 = {"state": {"prompt": "again"}}
             plugin._decide_turn(data2, "s1", agent, agent.provider, agent.model)
-        self.assertNotIn(self.LOCAL, self.asked[0][1]["model"]["criteria"])
         self.assertEqual((agent.provider, agent.model), ("anthropic", "claude-haiku-5-5"))
         self.assertEqual(data2["decision"].key, "anthropic/claude-haiku-5-5")
 
@@ -963,32 +1089,46 @@ class TagTest(Base):
         plugin._switch_provider = self._switch_provider
 
     def test_main_tag_resolves_allowed_model_and_ignores_hashtags(self):
-        self.assertEqual(plugin._manual_main("#gpt-6-sol 설계 검토"), "openai-codex/gpt-6-sol")
+        self.assertEqual(plugin._manual_main("#gpt-6-sol 설계 검토"), (SOL, "", "gpt-6-sol"))
+        self.assertEqual(plugin._manual_main("#gpt-6-sol@xhigh 설계 검토"), (SOL, "xhigh", "gpt-6-sol"))
         self.assertIsNone(plugin._manual_main("이슈 #12 확인"))  # unknown name: an ordinary hashtag
         self.assertIsNone(plugin._manual_main("see /docs#gpt-6-sol"))  # inside a path/URL: not a tag
 
     def test_main_tag_decides_without_asking_jev(self):
         agent = types.SimpleNamespace(provider="anthropic", model="claude-haiku-5-5")
-        data = {"state": {}, "manual": "openai-codex/gpt-6-sol"}
+        data = {"state": {}, "manual": (SOL, "high", "gpt-6-sol")}
         plugin._decide_turn(data, "tag-s1", agent, "anthropic", "claude-haiku-5-5")
         self.assertEqual(self.asked, [])
-        self.assertEqual(data["decision"].key, "openai-codex/gpt-6-sol")
+        self.assertEqual((data["decision"].key, data["decision"].effort), (SOL, "high"))
         self.assertIn("수동 #gpt-6-sol", data["decision"].line())
 
-    def test_main_local_tag_is_refused_with_reason(self):
+    def test_main_local_tag_runs_locally_or_says_why_not(self):
         plugin._ctx = Ctx(local_alias="local-flash")
         self.assertIsNone(plugin._manual_main("#glm53 확인"))
-        agent = types.SimpleNamespace(provider="anthropic", model="claude-haiku-5-5")
+        agent = types.SimpleNamespace(provider="anthropic", model="claude-haiku-5-5", base_url="")
         manual = plugin._manual_main("#flash 확인")
-        self.assertEqual(manual, "local:flash")
-        data = {"state": {}, "manual": manual}
-        plugin._decide_turn(data, "tag-s2", agent, "anthropic", "claude-haiku-5-5")
-        self.assertNotIn("decision", data)
-        self.assertIn("지원하지 않습니다", data["error"])
+        self.assertEqual(manual, ("local", "", "flash"))
+        route = {"model": "flash", "base_url": "http://127.0.0.1:8080/v1", "provider": "custom"}
+
+        def switch(a, provider, model):
+            a.provider, a.model, a.base_url = "custom", "flash", "http://127.0.0.1:8080/v1"
+        with patch.object(plugin, "_local_route", return_value=route), patch.object(plugin, "_switch_provider", switch):
+            data = {"state": {"prompt": "x"}, "manual": manual}
+            with patch.object(plugin, "_local_unavailable", return_value="다른 요청 처리 중"):
+                plugin._decide_turn(data, "tag-s2", agent, "", "")
+            self.assertNotIn("decision", data)
+            self.assertIn("다른 요청 처리 중", data["error"])
+            data = {"state": {"prompt": "x"}, "manual": manual}
+            with patch.object(plugin, "_local_unavailable", return_value=""):
+                plugin._decide_turn(data, "tag-s2", agent, "", "")
+        self.assertEqual((data["decision"].key, data["provider"]), ("custom/flash", "custom"))
+        self.assertEqual(self.asked, [])
 
     def test_sub_tag_cloud_model_skips_jev(self):
         r = plugin._make_backend().route_task({"goal": "write tests #sub:claude-haiku-5-5"}, {"model": ""})
         self.assertEqual((r["provider"], r["model"]), ("anthropic", "claude-haiku-5-5"))
+        r = plugin._make_backend().route_task({"goal": "write tests #sub:gpt-6-sol@high"}, {"model": ""})
+        self.assertEqual((r["model"], r["reasoning_effort"]), ("gpt-6-sol", "high"))
         self.assertEqual(self.asked, [])
 
     def test_sub_tag_unknown_name_is_refused(self):

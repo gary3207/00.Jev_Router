@@ -1,20 +1,23 @@
 ---
 name: decision-model-router
 description: "Use when setting up model routing or delegating subagents."
-version: 0.21.0
+version: 0.22.0
 author: gary3207
 license: MIT
 ---
 
 # Decision Router
 
-TypeSafe Jev picks the model and reasoning effort from the models the user allowed, using Artificial Analysis (AA)
-benchmark scores, price and live subscription quota. It works in two places, with no tool calls from you:
+Picks a model and reasoning effort for each job from the models the user allowed. TypeSafe Jev (the Decision API) judges the
+work; scores come from the user's A/B test and Artificial Analysis (AA). It works in two places, with no tool calls from you:
 
-- **Main turns**: once `/router setup` has run, every user turn is routed across all allowed providers (the live agent is switched like `/model`) (header line
-  `⚙️ <model> · effort <e> · <conf>%` above the reply). Follow-ups keep the model; risky work never steps down.
-- **Subagents**: with `delegation.backend: decision`, every `delegate_task` task is routed to any allowed provider/model
-  with its own effort. Just call `delegate_task` normally (parallel `tasks`, `output_schema` all work).
+- **Main turns**: once `/router setup` has run, Jev judges category, difficulty and importance of every user turn and code
+  picks the model and effort: A/B gate, AA gate, then the cheapest (the fastest if the user asks for speed), sparing the
+  subscription whose weekly quota is 20 points or more behind. The live agent is switched like `/model` (header line
+  `⚙️ <model> · effort <e> · <category> · 난이도 N · 중요도 …` above the reply). Follow-ups keep the model and effort.
+- **Subagents**: with `delegation.backend: decision`, Jev picks an allowed provider/model and effort for every
+  `delegate_task` task, unless the user named one.
+  Just call `delegate_task` normally (parallel `tasks`, `output_schema` all work).
 
 ## Setup (first install only: no allowed list saved yet)
 
@@ -23,7 +26,7 @@ benchmark scores, price and live subscription quota. It works in two places, wit
    that file in their editor (macOS: `open -t "<env_path>"`; Windows: `powershell.exe -NoProfile -Command
    "Start-Process notepad.exe -ArgumentList '\"<env_path>\"'"`). Never read, print, or accept a key in chat. After
    they save it, run `status` again; only `aa_key_set` and `aa_data` are checked. Without AA scores main-turn routing
-   is skipped (it needs a weakest -> strongest order) and subagent picks see quota only.
+   is skipped (it needs the AA index and cost) and subagent picks see quota only.
 1. `decision_router_models action=show`. If allowed models already exist, skip to step 5 unless the user asks to change
    them. Then `action=widget` reopens the picker with the saved list preselected. This skill invoked with the
    argument `model` (`/decision-router:decision-model-router model`) means "re-pick": go straight to `action=widget`.
@@ -47,7 +50,7 @@ When the user asks to select projects excluded from Jev, call `decision_router_m
 
 ## Pinning a model per project
 
-When the user asks to pin (고정) a model for a project, call `decision_router_models action=pins_widget` and display its `show` line alone. When a hidden turn starts `decision-router pins save `, parse the JSON object after it (`{project_id: "provider/model"}`, every pinned project) and call `decision_router_models action=pins_save` with `pins` set to it, then report the result. A pinned project's main turns and subagents run only that model: Jev, `#name`/`#sub:` tags, `decision_model`, quota and the configured `local_alias` are ignored, and subagent fallbacks are cleared. Choices are every local `model_aliases` entry (stored as `local:<alias>`) plus the allowed list. A local pin moves the main-turn agent onto that alias' endpoint; for subagents it takes the local lease and budget check like `#sub:<local>` and refuses (never reroutes) when busy. A project is either excluded or pinned: saving one removes the project from the other (the later save wins). Main-turn pins need main routing on (`enabled`); subagent pins need `delegation.backend: decision`.
+When the user asks to pin (고정) a model for a project, call `decision_router_models action=pins_widget` and display its `show` line alone. When a hidden turn starts `decision-router pins save `, parse the JSON object after it (`{project_id: "provider/model"}` or `"provider/model@effort"`, every pinned project) and call `decision_router_models action=pins_save` with `pins` set to it, then report the result. A pinned project's main turns and subagents run only that model: Jev, `#name`/`#sub:` tags, `decision_model`, quota and the configured `local_alias` are ignored, and subagent fallbacks are cleared. Choices are every local `model_aliases` entry (stored as `local:<alias>`) plus the allowed list. A local pin moves the main-turn agent onto that alias' endpoint; for subagents it takes the local lease and budget check like `#sub:<local>` and refuses (never reroutes) when busy. A project is either excluded or pinned: saving one removes the project from the other (the later save wins). Main-turn pins need main routing on (`enabled`); subagent pins need `delegation.backend: decision`.
 
 ## Updating the list after first setup
 
@@ -86,18 +89,20 @@ user asks, for example because models changed or new scores are needed:
 ## Delegating
 
 1. Answer directly, without delegating, for trivial chat or quick lookups.
-2. Call `delegate_task` as usual. Do not pass a model: Jev picks it. Only if the user named a model, set that task's
-   `decision_model` to its allowed id `provider/model`.
+2. Call `delegate_task` as usual. Do not pass a model: Jev picks it. Only if the user named a model or effort, set that task's
+   `decision_model` to its allowed id `provider/model` and `decision_effort` to low, medium, high or xhigh. If you leave
+   them out, the plugin applies what the user wrote in the message ("Opus 5.6 xhigh로 위임해줘") to that request's tasks.
 3. Add the backend's `NEEDS_INPUT:` line to each task's `context`. When a result starts with `NEEDS_INPUT:`, ask the
    user with `clarify`, then run that task again with what the child already did plus `User answer: ...` in
    `context`.
 4. Report each result's `route` (label = Jev confidence and runner-up, plus the provider/model/effort it ran on).
 
-## Local model (subagents only, when `local_alias` is set)
+## Local model (mainly for subagents, when `local_alias` is set)
 
 The local model (a `model_aliases` entry on a llama-server or Splash server; currently `local-glimmer`, Muse Glimmer 1.5 on
-muse-inference port 8081) saves subscription tokens and takes one task at a time. Jev never picks it for main
-turns; a main turn runs locally only with a project pin (`local:<alias>`) or when every subscription is below 5%. It needs `delegation.backend: decision`: with
+muse-inference port 8081) saves subscription tokens and takes one task at a time. A main turn runs locally only with a
+project pin (`local:<alias>`), when the user names it ("로컬로 해줘", `#glimmer`; that turn only), or when every
+subscription is below 5%. It needs `delegation.backend: decision`: with
 `default` Hermes never calls Jev, so `local_alias` has no effect. Older records mention GLM-5.3-Flash
 (`local-flash`, `#sub:flash`, 65,536-token slot); that setup is retired.
 
@@ -147,9 +152,10 @@ Test command: <cmd>                      (tests you wrote first, or existing tes
 ## Manual model tags
 
 The user can name a model in the message; Jev is then not asked for that turn or task.
-- Main turn: `#<name>` in the user message, e.g. `#gpt-6-sol 설계 검토`. Allowed cloud models only; a local name is refused.
-- Subagent: `#sub:<name>` in the task goal or context, e.g. `#sub:glimmer 테스트 작성`. Use the `local_alias` without
-  its `local-` prefix (`local-glimmer` → `glimmer`) or an allowed cloud short name.
+- Main turn: `#<name>` or `#<name>@<effort>` in the user message, e.g. `#gpt-6-sol@high 설계 검토`. Allowed cloud models or
+  the local name. A plain sentence ("이건 Opus 5.6 high로 해줘") works too, through Jev.
+- Subagent: `#sub:<name>` (optionally `@<effort>`) in the task goal or context, e.g. `#sub:glimmer 테스트 작성`. Use the
+  `local_alias` without its `local-` prefix (`local-glimmer` → `glimmer`) or an allowed cloud short name.
 - Unknown names on the main turn are ignored (ordinary hashtags). An unknown `#sub:` name refuses the task.
   When an explicit local choice is unavailable or over its input budget, refuse with the reason, never silently
   move it to Frontier. Full guide: README 「수동 모델 선택 태그」.

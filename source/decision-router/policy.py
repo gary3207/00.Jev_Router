@@ -1,25 +1,22 @@
-"""Routing policy: Jev questions and decisions. Pure code: no network, no Hermes.
+"""Decision API questions and what is read from the answers. Pure code: no network, no Hermes.
 
-Main-turn hysteresis (DOWN/UP mass, continuation hold, stakes floor) is adapted from okjpg/jev-hermes-router
-policy.py (MIT, Copyright (c) 2026 Bruno Okamoto), generalised from its fixed 4-tier ladder to the user's
-allowed models ordered weakest -> strongest by AA intelligence index.
+Main turns: the API judges the work (category, difficulty, importance, ...) and selection.py picks the model.
+Subagents still let the API pick from option lines. The continuation question and the switch-cost rule are adapted from
+okjpg/jev-hermes-router policy.py (MIT, Copyright (c) 2026 Bruno Okamoto).
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 EFFORTS = ("low", "medium", "high", "xhigh")
-# Probability mass, not argmax confidence (okjpg thresholds, validated there on 162 real turns).
-DOWN_MASS = 0.60     # step down to a model only if P(that model or weaker) >= 0.60
-UP_MASS = 0.50       # step up to the strongest model with P(that model or stronger) >= 0.50
-CONT_HOLD = 0.50     # continuation >= 0.50 -> never step down
-STAKES_FLOOR = 0.80  # stakes >= 0.80 -> never step down, effort at least medium
-POLICY_ID = f"d{DOWN_MASS}-u{UP_MASS}-c{CONT_HOLD}-s{STAKES_FLOOR}"
+CONT_HOLD = 0.50     # continuation >= 0.50 -> keep the model and effort unless the turn needs a stronger one
 CAP_CHARS = 2000
 CACHE_READ_RATIO = 0.1    # same as report.py: cache read at 10% of input
 CACHE_WRITE_RATIO = 1.25  # same as report.py: cache write at 125% of input
 SWITCH_HORIZON = 5        # shortcut: turns a new model is expected to stay; a step-down must repay its cache rewrite
                           # within this many turns. Upgrade by measuring switch durations in usage.jsonl
+IMPORTANCE = ("낮음", "보통", "높음")
 
 EFFORT_LEVELS = [
     "Answer directly; no deliberation needed.",
@@ -40,24 +37,86 @@ ACCURACY_FIRST = (" First judge how hard the task is, then choose the cheapest m
                   "need the top scorer: a few test items of difference do not matter there. Hard, ambiguous or "
                   "costly-mistake work: choose the most accurate. '실측 정답률' is the user's own test and outweighs "
                   "other benchmarks. Speed matters least.")
-TURN_MODEL_INSTR = (
-    "Which model should answer `prompt`, given `recent_turns` as context for what the user is doing? Options are "
-    "listed weakest to strongest with test results, benchmark scores, price and remaining quota." + ACCURACY_FIRST + CATEGORY_GUIDE)
 TASK_MODEL_INSTR = (
     "Which model should run `task` as an autonomous subagent? Options carry test results, benchmark scores, price "
     "and remaining quota. A 로컬 option costs nothing and uses no subscription." + ACCURACY_FIRST + CATEGORY_GUIDE)
 CONTINUATION_Q = {"type": "noul", "instructions": (
     "`prompt` is a follow-up that depends on the previous turn rather than a new task: an approval (\"yes\", "
     "\"go ahead\"), \"continue\", a small tweak to what was just produced, or a reaction to it.")}
-STAKES_Q = {"type": "noul", "instructions": (
-    "Carrying out `prompt` has real-world consequences if done wrong: it sends or publishes something, deletes or "
-    "overwrites data, deploys, spends money, or produces legal/financial text that someone will rely on.")}
+CATEGORY_Q = {"type": "choice", "instructions": "What kind of work does `prompt` mainly ask for?", "criteria": {
+    "coding": "writing, changing, debugging, testing or deploying code, scripts or software configuration",
+    "reasoning": "a math, logic, probability, algorithm, scheduling or optimisation problem with a checkable answer",
+    "summary": "condensing or restructuring given documents, notes, chats or meetings",
+    "classification": "labelling, filtering, judging or extracting given items by rules",
+    "other": "anything else: conversation, explanation, planning, strategy, research, writing, legal or financial "
+             "documents, file operations"}}
+DIFFICULTY_Q = {"type": "score", "instructions": "How hard is it to do what `prompt` asks completely and correctly?",
+                "criteria": [  # the A/B test's L1..L5
+                    "One basic rule or fact; a typo, lookup, greeting or tiny edit",
+                    "Two rules combined, ordinary edge cases; a small routine script, edit or note",
+                    "Several conditions to keep consistent across steps, states or a few files",
+                    "Must hold invariants across modules, versions or conflicting sources; unclear cause to find",
+                    "Plausible approaches fail; needs proof, optimality, concurrency, large scope or open design with "
+                    "trade-offs"]}
+IMPORTANCE_Q = {"type": "score", "instructions": "How much harm is done if the result of `prompt` is wrong?", "criteria": [
+    "None: casual talk, practice, curiosity or a rough draft",
+    "Ordinary work: someone uses it, but a mistake is noticed and fixed cheaply",
+    "Serious: hard to undo or affects others: sending, publishing, deploying, deleting, payments, legal, tax or "
+    "contract documents, decisions about people"]}
+FAST_Q = {"type": "noul", "instructions": "`prompt` asks for this request itself to be handled quickly or urgently."}
+NAMED_Q = {"type": "choice", "instructions": "How does `prompt` use the AI model name or effort level it contains?", "criteria": {
+    "run": "asks that this request itself be done with that model or effort level",
+    "delegate": "asks to delegate, hand over or assign this request to a subagent or another agent running that model",
+    "mention": "only talks about it: asks about, compares, excludes, edits text or code that contains it, or refers to "
+               "a past run"}}
 
 
-def turn_questions(options: dict) -> dict:
-    """options = {provider/model: facts}, weakest -> strongest."""
-    return {"model": {"type": "choice", "instructions": TURN_MODEL_INSTR, "criteria": options},
-            "effort": EFFORT_Q, "continuation": CONTINUATION_Q, "stakes": STAKES_Q}
+def turn_questions(named: dict | None = None) -> dict:
+    """``named`` = router.find_named(): the questions about a model are asked only when the prompt contains one."""
+    q = {"category": CATEGORY_Q, "difficulty": DIFFICULTY_Q, "importance": IMPORTANCE_Q,
+         "continuation": CONTINUATION_Q, "fast": FAST_Q}
+    models = list((named or {}).get("models") or {})
+    if models or (named or {}).get("effort"):
+        q["named"] = NAMED_Q
+    if len(models) > 1:
+        q["which"] = {"type": "choice", "instructions": "Which AI model does `prompt` ask to use?",
+                      "criteria": {m: f"the work should be done by {m}" for m in models}}
+    return q
+
+
+@dataclass
+class Judgement:
+    category: str
+    difficulty: int     # 1..5
+    importance: int     # 0..2
+    cont: float
+    fast: bool
+    intent: str = "mention"   # run | delegate | mention
+    model: str = ""           # label from find_named()
+
+
+def _top(answer: dict) -> str:
+    return max(answer["probabilities"], key=lambda k: float(answer["probabilities"][k]))
+
+
+def judge(answers: dict, named: dict | None = None) -> Judgement:
+    score = float(answers["difficulty"]["score"])
+    importance = min(2, max(0, round(float(answers["importance"]["score"]))))
+    # High importance rounds an unclear difficulty up: picking too weak a model is the costlier mistake there.
+    level = math.ceil(score - 0.05) if importance == 2 else round(score)
+    models = list((named or {}).get("models") or {})
+    return Judgement(_top(answers["category"]), min(5, max(1, level + 1)), importance,
+                     float(answers["continuation"]["noul"]), float(answers["fast"]["noul"]) >= 0.5,
+                     _top(answers["named"]) if "named" in answers else "mention",
+                     _top(answers["which"]) if "which" in answers else models[0] if models else "")
+
+
+def switch_pays(old, new, prefix: int) -> bool:
+    """Does moving a session cached at ``old`` price [input, output] to ``new`` repay the cache rewrite in time?"""
+    if not (old and new and prefix):
+        return True
+    saved = prefix * (old[0] - new[0]) * CACHE_READ_RATIO  # per turn: the prefix read cheaper
+    return saved * SWITCH_HORIZON >= prefix * new[0] * CACHE_WRITE_RATIO  # once: the prefix written to the new cache
 
 
 def task_questions(options: dict) -> dict:
@@ -85,78 +144,19 @@ def effort_of(answers: dict) -> tuple[str, float]:
 
 @dataclass
 class Decision:
-    ladder: list              # provider/model keys, weakest -> strongest
-    tier: int                 # chosen index
+    key: str                  # provider/model
     effort: str
-    asked: int                # Jev's argmax index
-    probs: list
-    cont: float
-    stakes: float
     tags: list = field(default_factory=list)
+    basis: str = ""           # what was judged, for the header
     ms: int = 0
-    score: float = 1.0
-    current: int = 0          # index the decision started from (last turn's model)
-
-    @property
-    def key(self) -> str:
-        return self.ladder[self.tier]
-
-    def replay_record(self) -> dict:
-        """Numbers only (no text): enough to re-run decide() offline when recalibrating."""
-        return {"ladder": self.ladder, "p": [round(x, 4) for x in self.probs], "cont": round(self.cont, 4),
-                "stakes": round(self.stakes, 4), "score": round(self.score, 4), "from": self.current,
-                "policy": POLICY_ID}
+    record: dict | None = None  # numbers only (no text), logged to recalibrate the gates
 
     def line(self, effort: str | None = None) -> str:
         """Header shown above the reply; ``effort`` = what was actually sent to the provider (None = unchanged)."""
-        parts = [f"⚙️ {self.key.split('/', 1)[-1]}", f"effort {effort or '기본'}",
-                 f"{round(self.probs[self.tier] * 100)}%"] + self.tags
+        parts = [f"⚙️ {self.key.split('/', 1)[-1]}", f"effort {effort or '기본'}", *filter(None, [self.basis]), *self.tags]
         if self.ms:
             parts.append(f"{self.ms}ms")
         return " · ".join(parts)
-
-
-def decide(answers: dict, ladder: list, current: int, ms: int = 0, prices: dict = None, prefix: int = 0) -> Decision:
-    """Main-turn policy. ``current`` = index of the model that ran the previous turn (None = not on the ladder).
-    ``prices`` {key: [input, output] US$/Mtok} and ``prefix`` (tokens in the session cache) enable the switch-cost gate."""
-    p_raw = answers["model"]["probabilities"]
-    probs = [float(p_raw.get(k, 0.0)) for k in ladder]
-    n = len(ladder)
-    asked = max(range(n), key=lambda i: probs[i])
-    cont = float(answers["continuation"]["noul"])
-    stakes = float(answers["stakes"]["noul"])
-    effort, score = effort_of(answers)
-    tags: list = []
-
-    current = asked if current is None else current  # the previous model is not on the ladder: no hysteresis
-    tier = current
-    if cont < CONT_HOLD and stakes < STAKES_FLOOR:
-        for t in range(current - 1, -1, -1):
-            if sum(probs[: t + 1]) >= DOWN_MASS:
-                tier = t
-            else:
-                break
-    for t in range(current + 1, n):
-        if sum(probs[t:]) >= UP_MASS:
-            tier = t
-
-    if cont >= CONT_HOLD and tier == current:
-        tags.append("이어감")
-    if stakes >= STAKES_FLOOR:
-        tier = max(tier, current)
-        tags.append("위험")
-        effort = EFFORTS[max(EFFORTS.index(effort), 1)]
-    pc, pn = (prices or {}).get(ladder[current]), (prices or {}).get(ladder[tier])
-    if tier < current and prefix and pc and pn:  # step-down only: quality step-ups are never blocked by cost
-        saved = prefix * (pc[0] - pn[0]) * CACHE_READ_RATIO / 1e6  # per turn: the prefix read cheaper
-        rewrite = prefix * pn[0] * CACHE_WRITE_RATIO / 1e6        # once: the prefix written to the new model's cache
-        if saved * SWITCH_HORIZON < rewrite:
-            tier = current
-            tags.append("전환비용 유지")
-    if tier == current and asked != current and "이어감" not in tags:
-        tags.append(f"유지(Jev:{ladder[asked].split('/', 1)[-1]})")
-    return Decision(ladder=list(ladder), tier=tier, effort=effort, asked=asked, probs=probs, cont=cont,
-                    stakes=stakes, tags=tags, ms=ms, score=score, current=current)
 
 
 def pick_task(answers: dict, keys: list) -> dict:

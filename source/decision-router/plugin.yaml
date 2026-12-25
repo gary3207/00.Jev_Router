@@ -1,6 +1,6 @@
 name: decision-router
-version: 0.21.0
-description: Jev picks the model and effort for every main-session turn (any allowed provider) and every subagent task (any allowed provider) from user-allowed models, using Artificial Analysis benchmarks and live subscription quota. Fails open.
+version: 0.22.0
+description: Picks the model and effort for every main-session turn and subagent task from user-allowed models. A Decision API (Jev) judges the work; A/B results, Artificial Analysis scores, cost and live subscription quota decide. Fails open.
 author: gary3207
 license: MIT
 kind: standalone
@@ -27,6 +27,18 @@ config_schema:
     type: str
     default: typesafe
     description: "Where Jev runs: typesafe | openrouter"
+  api_url:
+    type: str
+    default: ""
+    description: "Another Decision API of the same format; empty = the route's own URL"
+  api_model:
+    type: str
+    default: ""
+    description: "Decision model name; empty = the route's pinned version"
+  api_key_env:
+    type: str
+    default: ""
+    description: "Name of the .env key for api_url; empty = the route's own key"
   send_context:
     type: bool
     default: true
