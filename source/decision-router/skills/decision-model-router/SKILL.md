@@ -1,7 +1,7 @@
 ---
 name: decision-model-router
 description: "Use when setting up model routing or delegating subagents."
-version: 0.24.0
+version: 0.24.1
 author: gary3207
 license: MIT
 ---
@@ -67,7 +67,8 @@ single-provider list. If the user names models to add or remove in chat, apply t
 
 The list lives at `$HERMES_HOME/decision-router/candidates.json`, one per profile. AA scores need `AA_API_KEY` in `.env`
 (cached for 24h). Quota comes from `hermes usage --json` (cached for 5 minutes). Routing never waits for a refresh:
-it uses the cached copy and refreshes in the background.
+it uses the cached copy and refreshes in the background. A provider whose logins are all in cooldown (usage limit reached)
+counts as 0% until Hermes puts one back in use.
 
 ## Extra per-evaluation scores (refresh ONLY when the user asks)
 

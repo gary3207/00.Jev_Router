@@ -33,6 +33,8 @@ sys.modules["hermes_cli.config"] = types.SimpleNamespace(get_env_value=lambda k:
 sys.modules.setdefault("agent", types.ModuleType("agent"))
 sys.modules["agent.delegation_provider"] = types.SimpleNamespace(DelegationProvider=_Provider,
                                                                  DelegationRouteError=RouteError)
+sys.modules["agent.credential_pool"] = types.SimpleNamespace(
+    load_pool=lambda provider: types.SimpleNamespace(has_credentials=lambda: False))
 
 _spec = importlib.util.spec_from_file_location("router_pkg2", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
 plugin = importlib.util.module_from_spec(_spec)
@@ -1148,6 +1150,25 @@ class QuotaTest(Base):
         plugin._usage(["anthropic"])  # main turn asks for one provider
         got = plugin._usage(["anthropic", "openai-codex"], block=False)  # subagent route, never waits
         self.assertIn("97% 남음", plugin.router.quota_text(got["openai-codex"]))
+
+    def test_provider_in_cooldown_is_empty_until_it_reopens(self):
+        self.save(HAIKU, SOL)
+        self.reply = judged(5, 1)  # only sol passes
+        cooling = {"openai-codex"}
+        pools = types.SimpleNamespace(load_pool=lambda p: types.SimpleNamespace(
+            has_credentials=lambda: p != "custom", has_available=lambda: p not in cooling and p != "custom"))
+        route = lambda: plugin._make_backend().route_task({"goal": "x"}, {"model": ""})
+        with patch.dict(sys.modules, {"agent.credential_pool": pools}):
+            for cached in (None, {"windows": [{"label": "Weekly", "used_percent": 60}]}):  # failed or outdated reading
+                plugin._write_json(HOME / "decision-router" / "quota-openai-codex.json", cached)
+                r = route()
+                self.assertEqual(r["model"], "claude-haiku-5-5")
+                self.assertIn("제외: openai-codex", r["label"])
+            cooling.clear()
+            self.assertEqual(route()["model"], "gpt-6-sol")
+            self.assertIsNone(plugin._usage(["custom"])["custom"])  # no login at all: unknown, not empty
+        with patch.dict(sys.modules, {"agent.credential_pool": None}):  # Hermes moved the module: the reading stays
+            self.assertEqual(plugin._usage(["openai-codex"])["openai-codex"], cached)
 
 
 class TagTest(Base):

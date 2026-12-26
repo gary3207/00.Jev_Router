@@ -280,10 +280,23 @@ def _usage_one(provider: str):
     return json.loads(p.stdout) if p.returncode == 0 else None
 
 
+def _cooling(provider: str) -> bool:
+    """True while Hermes keeps every login of the provider out of use (usage limit reached, signed out)."""
+    try:
+        from agent.credential_pool import load_pool
+        pool = load_pool(provider)
+        return pool.has_credentials() and not pool.has_available()
+    except Exception as exc:
+        logger.warning("decision-router: login state of %s unknown, the quota reading stays in use: %s", provider, exc)
+        return False
+
+
 def _usage(providers, block: bool = True) -> dict:
     """{provider: `hermes usage --json`}, each cached 5 minutes in its own file. One shared file let calls with
     different provider sets (main turn: one; subagents: several) overwrite each other, hiding GPT quota."""
-    return {p: _cached(f"quota-{p}.json", USAGE_TTL, lambda p=p: _usage_one(p), block) for p in sorted(set(providers))}
+    out = {p: _cached(f"quota-{p}.json", USAGE_TTL, lambda p=p: _usage_one(p), block) for p in sorted(set(providers))}
+    # `hermes usage` fails during a cooldown, so the cache would say "unknown" or show an outdated reading
+    return {p: {"windows": [{"label": "사용 한도", "used_percent": 100}]} if _cooling(p) else u for p, u in out.items()}
 
 
 def _effort() -> str:

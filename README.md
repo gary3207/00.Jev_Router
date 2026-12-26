@@ -319,6 +319,7 @@ $d = "$env:LOCALAPPDATA\hermes\desktop-plugins\decision-router"; mkdir $d -Force
 - **AA 벤치마크와 잔량**: 시간이 오래 걸리지 않게 캐시에서만 읽습니다.
   - AA 벤치마크는 24시간, 잔량(`hermes usage --json`)은 5분 동안 캐시합니다.
   - 캐시가 만료되면 이전 값을 먼저 쓰고, 새 값은 백그라운드에서 가져옵니다.
+  - 사용 한도를 다 써서 Hermes가 provider의 모든 로그인을 대기시키는 동안에는 캐시와 관계없이 잔량을 0%로 봅니다. 대기가 풀리면 다시 후보가 됩니다.
   - 허용 모델을 저장할 때(선택 창, `/router model`) 새로 고른 모델(로컬 포함)의 AA 점수가 캐시에 없으면, 24시간을 기다리지 않고 바로 다시 받아옵니다. 결과는 저장 응답에 표시됩니다.
   - 평가별 점수(`aa-extra.json`)는 자동 수집하지 않습니다. 요청 시 저장소 루트에서 `python3 source/aa_refresh/fetch_leaderboard.py`로 FrontierCode 2.0, Terminal-Bench 4.1, AutomationBench 점수를 갱신할 수 있습니다. 기존 파일은 백업하며, 수집 절차와 대체 경로는 [번들 스킬](source/decision-router/skills/decision-model-router/SKILL.md#extra-per-evaluation-scores-refresh-only-when-the-user-asks)을 참고하세요.
 - **effort 적용 방식**
@@ -357,6 +358,7 @@ provider 전환은 실제 계정으로 확인합니다. 독립 `AIAgent`를 만�
 ## 변경 이력
 | 버전 | 내용 |
 |---|---|
+| 0.24.1 | 사용 한도를 다 쓴 구독을 계속 골라 `provider 전환 실패 … is not connected`가 뜨던 문제 수정: 모든 로그인이 대기 중인 provider의 잔량을 "정보 없음"이 아니라 0%로 처리(메인 턴·위임·로컬 전환 공통) |
 | 0.24.0 | 작업 중 모델 표시 추가: 턴을 시작할 때 고른 모델을 Desktop 입력창 위에 보여 줌(화면용 플러그인 `desktop/plugin.js` 별도 설치). 모델 선택 방식은 변화 없음 |
 | 0.23.0 | 위임도 메인 대화와 같은 규칙으로 선택: Jev는 카테고리·난이도·중요도만 판단하고 코드가 모델을 고름. 로컬 모델은 비용 0인 후보. 부모가 정하던 `decision_tier` 삭제. 빠른 처리 요청과 구독 균형을 위임에도 적용, Jev 실패 시 난이도 5로 보고 선택. 모든 자동 위임에 `Route-ID`를 붙여 실패한 클라우드 모델도 재시도에서 제외. 지표를 `L` 비율에서 로컬 비율로 변경 Hermes Core 함수의 런타임 교체를 제거하고 이미지 문맥이 있는 턴은 현재 모델을 유지 |
 | 0.22.0 | 메인 대화의 모델 선택을 새로 만듦: Jev는 카테고리·난이도·중요도만 판단하고 코드가 A/B 시험 → AA 지수 → 최저가 순으로 선택. 빠른 처리 요청, 문장으로 모델·effort 지정(메인·위임), `#태그@effort`, `decision_effort`, 구독 균형, 프로젝트 고정의 effort, 메인 대화 로컬 지정 추가. A/B 문서의 새 구조(문항별 결과)를 읽음. Jev 버전을 1.16으로 고정하고 API 교체 설정 추가. 위임의 자동 선택 방식은 그대로 |

@@ -320,6 +320,7 @@ The app loads it within a few seconds. If nothing appears, run **Reload desktop 
 - **AA benchmarks and quota**: Read only from cache to avoid delays.
   - AA benchmarks are cached for 24 hours and quota (`hermes usage --json`) for 5 minutes.
   - When the cache expires, the old value is used first and a fresh value is fetched in the background.
+  - While Hermes keeps every login of a provider in cooldown because its usage limit is reached, its quota counts as 0% whatever the cache says. It becomes a candidate again when the cooldown ends.
   - When saving allowed models (selection screen, `/router model`), if the AA score for a newly selected model (including local) is not cached, it is fetched again immediately without waiting 24 hours. The result appears in the save response.
   - Per-evaluation scores (`aa-extra.json`) are not collected automatically. On request, run `python3 source/aa_refresh/fetch_leaderboard.py` from the repository root to refresh FrontierCode 2.0, Terminal-Bench 4.1, and AutomationBench. The script backs up the existing file. See the [bundled skill](source/decision-router/skills/decision-model-router/SKILL.md#extra-per-evaluation-scores-refresh-only-when-the-user-asks) for the procedure and fallback.
 - **How effort is applied**
@@ -358,6 +359,7 @@ If `provider`, `model`, and `api_mode` in the output differ from their initial v
 ## Changelog
 | Version | Changes |
 |---|---|
+| 0.24.1 | Fixed picking a subscription that had reached its usage limit, which showed `provider 전환 실패 … is not connected`: a provider whose logins are all in cooldown now counts as 0% quota instead of unknown (main turns, delegation and the switch to local) |
 | 0.24.0 | Shows the picked model above the Desktop input while a turn runs (install the Desktop plugin `desktop/plugin.js` separately). Model selection is unchanged |
 | 0.23.0 | Delegation uses the same rules as main turns: Jev only judges category, difficulty and importance, and code picks the model. The local model is a free candidate. The parent-chosen `decision_tier` is removed. Requests for speed and subscription balancing also apply to delegation, and a failed Jev call counts as difficulty 5. Every automatic route has a `Route-ID`, so a failed cloud model is left out of the retry too. Metrics show the local share instead of the `L` share Removed the runtime override of Hermes Core; image-context turns now keep the live model. |
 | 0.22.0 | New main-conversation selection: Jev only judges category, difficulty and importance; code then applies the A/B test, the AA index and the lowest cost. Adds requests for speed, naming a model and effort in a sentence (main and delegation), `#tag@effort`, `decision_effort`, subscription balancing, effort in project pins and naming the local model on main turns. Reads the A/B repository's new per-question pages. Pins Jev to 1.16 and adds settings for another API. Automatic choice for delegation is unchanged |
